@@ -1,0 +1,909 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DataMind - Excel Intelligence Assistant</title>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        :root {
+            --primary: #6366f1;
+            --primary-dark: #4f46e5;
+            --primary-light: #e0e7ff;
+            --secondary: #08b981;
+            --danger: #ef4444;
+            --warning: #f59e0b;
+            --text-primary: #1f2937;
+            --text-secondary: #6b7280;
+            --bg-light: #f9fafb;
+            --border: #e5e7eb;
+            --shadow: 0 4px 6px rgba(0, 0, 0, 0.07), 0 10px 20px rgba(0, 0, 0, 0.05);
+            --shadow-lg: 0 10px 25px rgba(0, 0, 0, 0.1);
+        }
+
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen', 'Ubuntu', sans-serif;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+            color: var(--text-primary);
+        }
+
+        .container {
+            display: flex;
+            width: 100%;
+            max-width: 1400px;
+            height: 92vh;
+            background: white;
+            border-radius: 16px;
+            box-shadow: var(--shadow-lg);
+            overflow: hidden;
+        }
+
+        /* ===== SIDEBAR ===== */
+        .sidebar {
+            width: 320px;
+            background: linear-gradient(180deg, #ffffff 0%, #f9fafb 100%);
+            border-right: 1px solid var(--border);
+            display: flex;
+            flex-direction: column;
+            overflow-y: auto;
+            scrollbar-width: thin;
+        }
+
+        .sidebar::-webkit-scrollbar {
+            width: 6px;
+        }
+
+        .sidebar::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        .sidebar::-webkit-scrollbar-thumb {
+            background: #d1d5db;
+            border-radius: 3px;
+        }
+
+        .sidebar-header {
+            padding: 24px 20px 12px;
+            border-bottom: 1px solid var(--border);
+        }
+
+        .sidebar-header h2 {
+            font-size: 16px;
+            font-weight: 700;
+            color: var(--text-primary);
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .upload-section {
+            padding: 20px;
+        }
+
+        .upload-section label {
+            display: block;
+            font-size: 13px;
+            font-weight: 600;
+            margin-bottom: 12px;
+            color: var(--text-secondary);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        .file-input-wrapper {
+            position: relative;
+            overflow: hidden;
+            display: inline-block;
+            width: 100%;
+        }
+
+        .file-input-wrapper input[type=file] {
+            position: absolute;
+            left: -9999px;
+        }
+
+        .file-input-label {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            padding: 14px 16px;
+            background: var(--primary);
+            color: white;
+            border-radius: 10px;
+            cursor: pointer;
+            text-align: center;
+            font-size: 14px;
+            font-weight: 600;
+            transition: all 0.3s ease;
+            border: 2px solid transparent;
+        }
+
+        .file-input-label:hover {
+            background: var(--primary-dark);
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3);
+        }
+
+        .file-input-label:active {
+            transform: translateY(0);
+        }
+
+        #uploadStatus {
+            margin-top: 10px;
+            font-size: 13px;
+            font-weight: 500;
+            color: var(--text-secondary);
+            text-align: center;
+            min-height: 20px;
+        }
+
+        #uploadStatus.success {
+            color: var(--secondary);
+            animation: slideDown 0.3s ease;
+        }
+
+        #uploadStatus.error {
+            color: var(--danger);
+            animation: slideDown 0.3s ease;
+        }
+
+        @keyframes slideDown {
+            from { opacity: 0; transform: translateY(-8px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        .workbooks-section {
+            padding: 20px;
+            flex: 1;
+            overflow-y: auto;
+        }
+
+        .workbooks-section h3 {
+            font-size: 13px;
+            font-weight: 700;
+            margin-bottom: 12px;
+            color: var(--text-secondary);
+            text-transform: uppercase;
+            letter-spacing: 0.5px;
+        }
+
+        .workbooks-list {
+            list-style: none;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .workbooks-list li {
+            padding: 12px 14px;
+            background: white;
+            border-radius: 10px;
+            cursor: pointer;
+            border: 1.5px solid var(--border);
+            transition: all 0.2s ease;
+            font-size: 14px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+            color: var(--text-primary);
+            font-weight: 500;
+            position: relative;
+        }
+
+        .workbooks-list li:hover {
+            border-color: var(--primary);
+            background: var(--primary-light);
+            transform: translateX(4px);
+        }
+
+        .workbooks-list li.active {
+            background: var(--primary);
+            color: white;
+            border-color: var(--primary);
+            box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3);
+        }
+
+        .empty-workbooks {
+            color: var(--text-secondary);
+            font-size: 13px;
+            text-align: center;
+            padding: 20px 10px;
+        }
+
+        /* ===== MAIN CONTENT ===== */
+        .main-content {
+            flex: 1;
+            display: flex;
+            flex-direction: column;
+        }
+
+        .chat-header {
+            padding: 20px 24px;
+            background: white;
+            border-bottom: 1px solid var(--border);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .header-left {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        .header-left h1 {
+            font-size: 18px;
+            font-weight: 700;
+            color: var(--text-primary);
+        }
+
+        .workbook-badge {
+            display: inline-block;
+            padding: 4px 12px;
+            background: var(--primary-light);
+            color: var(--primary);
+            border-radius: 20px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        .header-right {
+            display: flex;
+            gap: 12px;
+            align-items: center;
+        }
+
+        .header-controls {
+            display: flex;
+            gap: 8px;
+            background: var(--bg-light);
+            border-radius: 10px;
+            padding: 4px;
+        }
+
+        .toggle-mode {
+            padding: 8px 14px;
+            background: transparent;
+            color: var(--text-secondary);
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 600;
+            transition: all 0.2s ease;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .toggle-mode:hover {
+            color: var(--primary);
+            background: white;
+        }
+
+        .toggle-mode.active {
+            background: white;
+            color: var(--primary);
+            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
+        }
+
+        /* ===== CHAT MESSAGES ===== */
+        .chat-messages {
+            flex: 1;
+            overflow-y: auto;
+            padding: 24px;
+            background: white;
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+            scrollbar-width: thin;
+        }
+
+        .chat-messages::-webkit-scrollbar {
+            width: 6px;
+        }
+
+        .chat-messages::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        .chat-messages::-webkit-scrollbar-thumb {
+            background: #d1d5db;
+            border-radius: 3px;
+        }
+
+        .message-wrapper {
+            display: flex;
+            animation: fadeIn 0.3s ease-out;
+        }
+
+        @keyframes fadeIn {
+            from {
+                opacity: 0;
+                transform: translateY(8px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        .message-wrapper.user {
+            justify-content: flex-end;
+        }
+
+        .message-wrapper.bot {
+            justify-content: flex-start;
+        }
+
+        .message-container {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            max-width: 65%;
+        }
+
+        .message-wrapper.user .message-container {
+            align-items: flex-end;
+        }
+
+        .message-wrapper.bot .message-container {
+            align-items: flex-start;
+        }
+
+        .message-content {
+            padding: 12px 16px;
+            border-radius: 12px;
+            word-wrap: break-word;
+            font-size: 14px;
+            line-height: 1.5;
+            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+        }
+
+        .message-wrapper.user .message-content {
+            background: var(--primary);
+            color: white;
+            border-bottom-right-radius: 4px;
+        }
+
+        .message-wrapper.bot .message-content {
+            background: var(--bg-light);
+            color: var(--text-primary);
+            border-bottom-left-radius: 4px;
+            border: 1px solid var(--border);
+        }
+
+        .message-source {
+            font-size: 12px;
+            color: var(--text-secondary);
+            padding: 0 4px;
+            display: flex;
+            align-items: center;
+            gap: 4px;
+        }
+
+        .empty-state {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            flex: 1;
+            text-align: center;
+            color: var(--text-secondary);
+        }
+
+        .empty-state-icon {
+            font-size: 64px;
+            margin-bottom: 16px;
+            opacity: 0.5;
+        }
+
+        .empty-state h3 {
+            font-size: 18px;
+            font-weight: 600;
+            margin-bottom: 8px;
+            color: var(--text-primary);
+        }
+
+        .empty-state p {
+            font-size: 14px;
+            max-width: 300px;
+            line-height: 1.6;
+        }
+
+        /* ===== LOADING ===== */
+        .loading {
+            display: flex;
+            gap: 6px;
+            align-items: center;
+        }
+
+        .loading span {
+            width: 8px;
+            height: 8px;
+            background: var(--primary);
+            border-radius: 50%;
+            animation: pulse 1.4s infinite;
+        }
+
+        .loading span:nth-child(2) {
+            animation-delay: 0.2s;
+        }
+
+        .loading span:nth-child(3) {
+            animation-delay: 0.4s;
+        }
+
+        @keyframes pulse {
+            0%, 80%, 100% {
+                transform: scaleY(0.6);
+                opacity: 0.4;
+            }
+            40% {
+                transform: scaleY(1);
+                opacity: 1;
+            }
+        }
+
+        /* ===== CHAT INPUT SECTION ===== */
+        .chat-input-section {
+            padding: 20px 24px 24px;
+            background: white;
+            border-top: 1px solid var(--border);
+            display: flex;
+            gap: 12px;
+        }
+
+        .input-group {
+            flex: 1;
+            display: flex;
+            gap: 12px;
+        }
+
+        .chat-input {
+            flex: 1;
+            padding: 12px 16px;
+            border: 1.5px solid var(--border);
+            border-radius: 10px;
+            font-size: 14px;
+            font-family: inherit;
+            transition: all 0.2s ease;
+            background: white;
+            color: var(--text-primary);
+            resize: none;
+            max-height: 100px;
+        }
+
+        .chat-input::placeholder {
+            color: var(--text-secondary);
+        }
+
+        .chat-input:hover {
+            border-color: #d1d5db;
+        }
+
+        .chat-input:focus {
+            outline: none;
+            border-color: var(--primary);
+            box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.1);
+            background: white;
+        }
+
+        .send-btn {
+            padding: 12px 24px;
+            background: var(--primary);
+            color: white;
+            border: none;
+            border-radius: 10px;
+            cursor: pointer;
+            font-size: 14px;
+            font-weight: 600;
+            transition: all 0.2s ease;
+            white-space: nowrap;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            min-width: 100px;
+            justify-content: center;
+        }
+
+        .send-btn:hover:not(:disabled) {
+            background: var(--primary-dark);
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3);
+        }
+
+        .send-btn:active:not(:disabled) {
+            transform: translateY(0);
+        }
+
+        .send-btn:disabled {
+            background: #d1d5db;
+            cursor: not-allowed;
+            opacity: 0.6;
+        }
+
+        /* ===== RESPONSIVE ===== */
+        @media (max-width: 1024px) {
+            .message-container {
+                max-width: 75%;
+            }
+        }
+
+        @media (max-width: 768px) {
+            .container {
+                flex-direction: column;
+                height: auto;
+                min-height: 100vh;
+            }
+
+            .sidebar {
+                width: 100%;
+                max-height: 180px;
+                border-right: none;
+                border-bottom: 1px solid var(--border);
+            }
+
+            .sidebar-header {
+                padding: 16px 20px 8px;
+            }
+
+            .upload-section {
+                padding: 12px 20px;
+            }
+
+            .workbooks-section {
+                padding: 12px 20px;
+            }
+
+            .message-container {
+                max-width: 85%;
+            }
+
+            .chat-header {
+                flex-direction: column;
+                gap: 12px;
+                align-items: flex-start;
+            }
+
+            .header-right {
+                width: 100%;
+            }
+
+            .chat-input-section {
+                flex-direction: column;
+            }
+
+            .input-group {
+                flex-direction: column;
+            }
+
+            .send-btn {
+                width: 100%;
+            }
+        }
+
+        @media (max-width: 480px) {
+            .message-container {
+                max-width: 90%;
+            }
+
+            .chat-messages {
+                padding: 16px;
+                gap: 12px;
+            }
+
+            .chat-header {
+                padding: 16px;
+            }
+
+            .chat-input-section {
+                padding: 16px;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <!-- ===== SIDEBAR ===== -->
+        <div class="sidebar">
+            <div class="sidebar-header">
+                <h2><i class="fas fa-file-excel"></i> Data Files</h2>
+            </div>
+            
+            <div class="upload-section">
+                <label><i class="fas fa-cloud-upload-alt"></i> Upload Excel</label>
+                <div class="file-input-wrapper">
+                    <input type="file" id="fileInput" accept=".xlsx,.xls" />
+                    <label class="file-input-label" for="fileInput">
+                        <i class="fas fa-plus"></i> Choose File
+                    </label>
+                </div>
+                <div id="uploadStatus" class="upload-status"></div>
+            </div>
+
+            <div class="workbooks-section">
+                <h3><i class="fas fa-list"></i> Recent Files</h3>
+                <ul id="workbooksList" class="workbooks-list"></ul>
+                <div id="emptyWorkbooks" class="empty-workbooks" style="display: none;">
+                    No files uploaded yet
+                </div>
+            </div>
+        </div>
+
+        <!-- ===== MAIN CHAT AREA ===== -->
+        <div class="main-content">
+            <div class="chat-header">
+                <div class="header-left">
+                    <div>
+                        <h1>DataMind</h1>
+                        <div class="workbook-badge" id="currentWorkbookBadge" style="display: none;">
+                            <i class="fas fa-database"></i> <span id="currentWorkbook"></span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="header-right">
+                    <div class="header-controls">
+                        <button id="toggleMode" class="toggle-mode active" title="Toggle between AI and Local search">
+                            <i class="fas fa-robot"></i> AI Mode
+                        </button>
+                        <button id="toggleMode2" class="toggle-mode" title="Local search mode">
+                            <i class="fas fa-search"></i> Local
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div id="chatMessages" class="chat-messages">
+                <div class="empty-state">
+                    <div class="empty-state-icon">💡</div>
+                    <h3>Welcome to DataMind</h3>
+                    <p>Upload an Excel file to start querying your data with AI-powered insights</p>
+                </div>
+            </div>
+
+            <div class="chat-input-section">
+                <div class="input-group">
+                    <input 
+                        type="text" 
+                        id="chatInput" 
+                        class="chat-input" 
+                        placeholder="Ask a question about your data..."
+                        disabled
+                    />
+                    <button id="sendBtn" class="send-btn" disabled>
+                        <i class="fas fa-paper-plane"></i> Send
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const API_BASE = 'http://127.0.0.1:8000';
+        let currentWorkbook = null;
+        let useAIMode = true;
+
+        // Elements
+        const fileInput = document.getElementById('fileInput');
+        const uploadStatus = document.getElementById('uploadStatus');
+        const workbooksList = document.getElementById('workbooksList');
+        const emptyWorkbooks = document.getElementById('emptyWorkbooks');
+        const chatMessages = document.getElementById('chatMessages');
+        const chatInput = document.getElementById('chatInput');
+        const sendBtn = document.getElementById('sendBtn');
+        const currentWorkbookEl = document.getElementById('currentWorkbook');
+        const currentWorkbookBadge = document.getElementById('currentWorkbookBadge');
+        const toggleMode = document.getElementById('toggleMode');
+        const toggleMode2 = document.getElementById('toggleMode2');
+
+        // Load workbooks on startup
+        loadWorkbooks();
+
+        // File upload
+        fileInput.addEventListener('change', handleFileUpload);
+
+        // Chat functionality
+        sendBtn.addEventListener('click', sendMessage);
+        chatInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                sendMessage();
+            }
+        });
+
+        // Toggle AI/Local mode
+        toggleMode.addEventListener('click', () => {
+            useAIMode = true;
+            updateModeButtons();
+            chatMessages.innerHTML = '';
+            addMessage('bot', `<i class="fas fa-robot"></i> AI Mode activated. I'll use advanced retrieval to answer your questions!`);
+        });
+
+        toggleMode2.addEventListener('click', () => {
+            useAIMode = false;
+            updateModeButtons();
+            chatMessages.innerHTML = '';
+            addMessage('bot', `<i class="fas fa-search"></i> Local Mode activated. Using direct data search.`);
+        });
+
+        function updateModeButtons() {
+            toggleMode.classList.toggle('active', useAIMode);
+            toggleMode2.classList.toggle('active', !useAIMode);
+        }
+
+        async function loadWorkbooks() {
+            try {
+                const res = await fetch(`${API_BASE}/api/workbooks`);
+                const data = await res.json();
+                renderWorkbooks(data.workbooks);
+            } catch (error) {
+                console.error('Error loading workbooks:', error);
+                addMessage('bot', '❌ Unable to load workbooks. Please check your connection.');
+            }
+        }
+
+        function renderWorkbooks(workbooks) {
+            workbooksList.innerHTML = '';
+            
+            if (workbooks.length === 0) {
+                emptyWorkbooks.style.display = 'block';
+                return;
+            }
+            
+            emptyWorkbooks.style.display = 'none';
+            workbooks.forEach(wb => {
+                const li = document.createElement('li');
+                li.innerHTML = `<i class="fas fa-file-excel"></i> ${wb}`;
+                li.addEventListener('click', () => selectWorkbook(wb, li));
+                workbooksList.appendChild(li);
+            });
+        }
+
+        function selectWorkbook(wb, element) {
+            currentWorkbook = wb;
+            document.querySelectorAll('#workbooksList li').forEach(li => {
+                li.classList.remove('active');
+            });
+            element.classList.add('active');
+            currentWorkbookEl.textContent = wb.replace(/\.(xlsx|xls)$/, '');
+            currentWorkbookBadge.style.display = 'inline-block';
+            chatMessages.innerHTML = '';
+            chatInput.disabled = true;
+            sendBtn.disabled = true;
+            
+            // Show loading message while indexing
+            addMessage('bot', `<i class="fas fa-spinner fa-spin"></i> Loading and analyzing <strong>${wb}</strong>... This may take a moment.`);
+            
+            // Call the backend to load and index the workbook
+            fetch(`${API_BASE}/api/workbooks/${wb}/select`, {
+                method: 'POST'
+            })
+            .then(res => res.json())
+            .then(data => {
+                chatMessages.innerHTML = '';  // Clear loading message
+                chatInput.disabled = false;
+                sendBtn.disabled = false;
+                addMessage('bot', `<i class="fas fa-check-circle"></i> <strong>${wb}</strong> is ready! It has been fully analyzed. Ask me anything about this file!`);
+            })
+            .catch(error => {
+                console.error('Workbook selection error:', error);
+                chatMessages.innerHTML = '';
+                chatInput.disabled = false;
+                sendBtn.disabled = false;
+                addMessage('bot', `<i class="fas fa-exclamation-circle"></i> Ready to query <strong>${wb}</strong>`);
+            });
+        }
+
+        async function handleFileUpload(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            const formData = new FormData();
+            formData.append('file', file);
+
+            uploadStatus.textContent = '⏳ Uploading...';
+            uploadStatus.className = 'upload-status';
+
+            try {
+                const res = await fetch(`${API_BASE}/upload`, {
+                    method: 'POST',
+                    body: formData
+                });
+
+                if (res.ok) {
+                    const data = await res.json();
+                    uploadStatus.textContent = '✅ Uploaded successfully!';
+                    uploadStatus.className = 'upload-status success';
+                    fileInput.value = '';
+                    setTimeout(() => loadWorkbooks(), 500);
+                } else {
+                    const errorData = await res.json();
+                    uploadStatus.textContent = `❌ ${errorData.detail || 'Upload failed'}`;
+                    uploadStatus.className = 'upload-status error';
+                }
+            } catch (error) {
+                console.error('Upload error:', error);
+                uploadStatus.textContent = `❌ ${error.message}`;
+                uploadStatus.className = 'upload-status error';
+            }
+        }
+
+        async function sendMessage() {
+            const message = chatInput.value.trim();
+            if (!message || !currentWorkbook) return;
+
+            // Add user message
+            addMessage('user', message);
+            chatInput.value = '';
+
+            // Show loading
+            const loadingEl = addMessage('bot', '');
+            loadingEl.innerHTML = '<div class="loading"><span></span><span></span><span></span></div>';
+
+            try {
+                const endpoint = useAIMode ? '/chat' : '/chat/local';
+                const res = await fetch(`${API_BASE}${endpoint}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        workbook: currentWorkbook,
+                        message: message
+                    })
+                });
+
+                const data = await res.json();
+                
+                // Remove loading message
+                loadingEl.parentElement.remove();
+
+                // Add bot response
+                const botMsg = addMessage('bot', data.response);
+                const sourceEl = document.createElement('div');
+                sourceEl.className = 'message-source';
+                sourceEl.innerHTML = `<i class="fas fa-info-circle"></i> ${data.source}`;
+                botMsg.parentElement.appendChild(sourceEl);
+
+                // Scroll to bottom
+                chatMessages.scrollTop = chatMessages.scrollHeight;
+            } catch (error) {
+                loadingEl.parentElement.remove();
+                addMessage('bot', `❌ Error: ${error.message}`);
+            }
+        }
+
+        function addMessage(sender, text) {
+            const msgWrapper = document.createElement('div');
+            msgWrapper.className = `message-wrapper ${sender}`;
+
+            const msgContainer = document.createElement('div');
+            msgContainer.className = 'message-container';
+
+            const contentDiv = document.createElement('div');
+            contentDiv.className = 'message-content';
+            contentDiv.innerHTML = text;
+
+            msgContainer.appendChild(contentDiv);
+            msgWrapper.appendChild(msgContainer);
+            chatMessages.appendChild(msgWrapper);
+
+            chatMessages.scrollTop = chatMessages.scrollHeight;
+            return contentDiv;
+        }
+    </script>
+</body>
+</html>
