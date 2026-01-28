@@ -9,6 +9,7 @@ import os
 from difflib import SequenceMatcher
 from dotenv import load_dotenv
 from graph_rag_utils import GraphRAGManager, format_graph_context
+from vector_store import VectorStore, get_vector_store
 from huggingface_hub import InferenceClient
 
 load_dotenv()
@@ -60,6 +61,93 @@ loaded_workbooks: Dict[str, Dict[str, pd.DataFrame]] = {}
 
 # Initialize Graph RAG Manager
 graph_rag = GraphRAGManager(index_dir="graph_index")
+
+# Initialize Vector Store
+try:
+    vector_store = get_vector_store()
+    print("✓ Vector Store initialized")
+except Exception as e:
+    vector_store = None
+    print(f"✗ Vector Store initialization failed: {e}")
+
+# ═══════════════════════════════════════════════════════════════
+# AUTO-INDEX DATASETS ON STARTUP
+# ═══════════════════════════════════════════════════════════════
+
+def auto_index_datasets():
+    """Auto-index all Excel files in DATA_DIR on startup."""
+    if not vector_store:
+        print("⚠ Vector store not available, skipping auto-index")
+        return
+    
+    print("\n→ Auto-indexing datasets...")
+    indexed = 0
+    
+    for ext in ['*.xlsx', '*.xls']:
+        for filepath in DATA_DIR.glob(ext):
+            if filepath.name.startswith('~$'):  # Skip temp files
+                continue
+            
+            workbook_name = filepath.name
+            
+            # Check if already indexed
+            stats = vector_store.get_stats(workbook_name)
+            if stats.get("indexed"):
+                print(f"  ✓ {workbook_name} already indexed ({stats.get('num_chunks', 0)} chunks)")
+                indexed += 1
+                continue
+            
+            # Build index
+            try:
+                print(f"  → Indexing {workbook_name}...")
+                sheets_data = {}
+                engine = "xlrd" if filepath.suffix.lower() == ".xls" else "openpyxl"
+                xls = pd.ExcelFile(filepath, engine=engine)
+                for sheet_name in xls.sheet_names:
+                    sheets_data[sheet_name] = pd.read_excel(filepath, sheet_name=sheet_name, engine=engine)
+                
+                result = vector_store.build_index(workbook_name, sheets_data)
+                if "error" not in result:
+                    print(f"  ✓ {workbook_name} indexed ({result.get('chunks', 0)} chunks)")
+                    indexed += 1
+                else:
+                    print(f"  ✗ {workbook_name} failed: {result.get('error')}")
+            except Exception as e:
+                print(f"  ✗ {workbook_name} error: {e}")
+    
+    print(f"→ Auto-indexing complete: {indexed} files indexed\n")
+
+# Run auto-index on startup
+auto_index_datasets()
+
+# ═══════════════════════════════════════════════════════════════
+# CONVERSATION HISTORY (for follow-up questions)
+# ═══════════════════════════════════════════════════════════════
+
+# Store conversation history per workbook (in-memory)
+# Format: {workbook_name: [{"role": "user/assistant", "content": "..."}]}
+conversation_history: Dict[str, List[Dict[str, str]]] = {}
+MAX_HISTORY_LENGTH = 10  # Keep last 10 messages per workbook
+
+def get_conversation_history(workbook: str) -> List[Dict[str, str]]:
+    """Get conversation history for a workbook."""
+    return conversation_history.get(workbook, [])
+
+def add_to_history(workbook: str, role: str, content: str):
+    """Add a message to conversation history."""
+    if workbook not in conversation_history:
+        conversation_history[workbook] = []
+    
+    conversation_history[workbook].append({"role": role, "content": content})
+    
+    # Keep only last N messages
+    if len(conversation_history[workbook]) > MAX_HISTORY_LENGTH:
+        conversation_history[workbook] = conversation_history[workbook][-MAX_HISTORY_LENGTH:]
+
+def clear_history(workbook: str):
+    """Clear conversation history for a workbook."""
+    if workbook in conversation_history:
+        conversation_history[workbook] = []
 
 # ═══════════════════════════════════════════════════════════════
 # MODELS
@@ -209,7 +297,7 @@ async def get_sheets(workbook: str):
 
 @app.post("/api/workbooks/{workbook}/select")
 async def select_workbook(workbook: str):
-    """Load workbook into memory."""
+    """Load workbook into memory and build vector index."""
     try:
         path = get_workbook_path(workbook)
         if not path.exists():
@@ -218,13 +306,39 @@ async def select_workbook(workbook: str):
         sheets_data = load_excel_file(path)
         loaded_workbooks[workbook] = sheets_data
         
+        # Clear conversation history when switching workbooks
+        clear_history(workbook)
+        
+        # Build vector index for semantic search
+        vector_stats = {}
+        if vector_store:
+            try:
+                vector_stats = vector_store.build_index(workbook, sheets_data)
+                print(f"✓ Vector index built for {workbook}")
+            except Exception as e:
+                print(f"✗ Vector index failed: {e}")
+                vector_stats = {"error": str(e)}
+        
         return JSONResponse({
-            "message": "Workbook loaded",
+            "message": "Workbook loaded and indexed",
             "workbook": workbook,
-            "sheets": list(sheets_data.keys())
+            "sheets": list(sheets_data.keys()),
+            "vector_index": vector_stats
         })
     except Exception as e:
         return JSONResponse({"error": clean_text(str(e))}, status_code=400)
+
+@app.delete("/api/workbooks/{workbook}/history")
+async def clear_chat_history(workbook: str):
+    """Clear conversation history for a workbook."""
+    clear_history(workbook)
+    return JSONResponse({"message": f"Conversation history cleared for {workbook}"})
+
+@app.get("/api/workbooks/{workbook}/history")
+async def get_chat_history(workbook: str):
+    """Get conversation history for a workbook."""
+    history = get_conversation_history(workbook)
+    return JSONResponse({"workbook": workbook, "history": history, "count": len(history)})
 
 @app.post("/chat/local")
 async def chat_local(request: ChatRequest):
@@ -484,7 +598,7 @@ async def chat_local(request: ChatRequest):
 
 @app.post("/chat")
 async def chat_ai(request: ChatRequest):
-    """AI-powered chat with Graph RAG retrieval."""
+    """AI-powered chat with comprehensive data analysis."""
     try:
         path = get_workbook_path(request.workbook)
         if not path.exists():
@@ -492,83 +606,130 @@ async def chat_ai(request: ChatRequest):
         
         sheets_data = load_excel_file(path)
         
-        # Build context with ACTUAL DATA - ALL columns
+        # ===== BUILD COMPREHENSIVE DATA CONTEXT =====
         data_context = ""
-        query_lower = request.message.lower()
+        import re
         
         for sheet_name, df in sheets_data.items():
-            all_columns = list(df.columns)  # Ensure we capture ALL columns
+            all_columns = list(df.columns)
             
-            # Add sheet info with ALL columns listed
-            data_context += f"\n=== Sheet: {sheet_name} ===\n"
-            data_context += f"Total columns ({len(all_columns)}): {', '.join(all_columns)}\n"
-            data_context += f"Total rows: {len(df)}\n"
+            # 1. DATASET OVERVIEW
+            data_context += f"\n{'='*50}\n"
+            data_context += f"DATASET: {sheet_name}\n"
+            data_context += f"{'='*50}\n"
+            data_context += f"Total Rows: {len(df)}\n"
+            data_context += f"Total Columns: {len(all_columns)}\n"
+            data_context += f"Columns: {', '.join(all_columns)}\n\n"
             
-            # Try to find relevant rows based on query
-            relevant_rows = None
+            # 2. COLUMN STATISTICS (for analytics questions)
+            data_context += "COLUMN ANALYSIS:\n"
+            for col in all_columns:
+                dtype = str(df[col].dtype)
+                non_null = df[col].notna().sum()
+                unique_count = df[col].nunique()
+                
+                if pd.api.types.is_numeric_dtype(df[col]):
+                    # Numeric column - show stats
+                    stats = df[col].describe()
+                    data_context += f"  - {col} (numeric): min={stats.get('min', 'N/A')}, max={stats.get('max', 'N/A')}, mean={stats.get('mean', 'N/A'):.2f}, unique={unique_count}\n"
+                else:
+                    # Text column - show unique values sample
+                    sample_vals = df[col].dropna().unique()[:5]
+                    data_context += f"  - {col} (text): {unique_count} unique values. Examples: {', '.join(map(str, sample_vals))}\n"
             
-            # Extract numbers from query (like study id 1534)
-            import re
+            # 3. FIND RELEVANT DATA BASED ON QUERY
+            data_context += "\n"
+            
+            # Extract search terms from query
             numbers = re.findall(r'\d+', request.message)
+            keywords = [w for w in request.message.lower().split() if len(w) > 3 and w not in ['what', 'which', 'where', 'when', 'that', 'this', 'have', 'does', 'about', 'from', 'with']]
             
-            # Search for matching rows
+            relevant_rows = pd.DataFrame()
+            
+            # Search by numbers (IDs)
             for num in numbers:
                 for col in all_columns:
                     try:
-                        # Try numeric match
                         matches = df[pd.to_numeric(df[col], errors='coerce') == int(num)]
                         if not matches.empty:
-                            relevant_rows = matches
-                            break
-                        # Try string match
-                        matches = df[df[col].astype(str).str.contains(num, na=False)]
+                            relevant_rows = pd.concat([relevant_rows, matches]).drop_duplicates()
+                        matches = df[df[col].astype(str).str.contains(str(num), case=False, na=False)]
                         if not matches.empty:
-                            relevant_rows = matches
-                            break
+                            relevant_rows = pd.concat([relevant_rows, matches]).drop_duplicates()
                     except:
                         continue
-                if relevant_rows is not None:
-                    break
             
-            # Helper function to format row with ALL columns (truncate very long text)
-            def format_row_all_columns(row, columns):
-                """Format a row including EVERY column, truncating very long values."""
+            # Search by keywords
+            for keyword in keywords:
+                for col in all_columns:
+                    try:
+                        if df[col].dtype == 'object':
+                            matches = df[df[col].astype(str).str.contains(keyword, case=False, na=False)]
+                            if not matches.empty:
+                                relevant_rows = pd.concat([relevant_rows, matches]).drop_duplicates()
+                    except:
+                        continue
+            
+            # 4. FORMAT RELEVANT DATA
+            def format_row(row, columns):
                 parts = []
                 for col in columns:
                     val = row[col]
-                    if pd.notna(val) and str(val).strip() != '':
+                    if pd.notna(val) and str(val).strip():
                         val_str = str(val)
-                        # Truncate very long text but keep it meaningful
-                        if len(val_str) > 500:
-                            val_str = val_str[:500] + "...(truncated)"
+                        if len(val_str) > 300:
+                            val_str = val_str[:300] + "..."
                         parts.append(f"{col}: {val_str}")
-                    else:
-                        parts.append(f"{col}: (empty)")
-                return " | ".join(parts)  # Compact format
+                return " | ".join(parts)
             
-            # If found relevant rows, include ALL columns for each row
-            if relevant_rows is not None and not relevant_rows.empty:
-                data_context += f"\nRelevant data ({len(relevant_rows)} rows):\n"
-                for idx, row in relevant_rows.head(2).iterrows():  # Limit to 2 rows
-                    data_context += f"Row: {format_row_all_columns(row, all_columns)}\n"
+            if not relevant_rows.empty:
+                data_context += f"MATCHING DATA ({len(relevant_rows)} rows found):\n"
+                for idx, row in relevant_rows.head(5).iterrows():
+                    data_context += f"[Row {idx}] {format_row(row, all_columns)}\n\n"
             else:
-                # Include sample data with ALL columns
-                data_context += f"\nSample data:\n"
-                for idx, row in df.head(1).iterrows():  # Just 1 sample row
-                    data_context += f"Row: {format_row_all_columns(row, all_columns)}\n"
+                data_context += "SAMPLE DATA (first 5 rows):\n"
+                for idx, row in df.head(5).iterrows():
+                    data_context += f"[Row {idx}] {format_row(row, all_columns)}\n\n"
+            
+            # 5. RELATIONSHIPS (for relational questions)
+            data_context += "POTENTIAL RELATIONSHIPS:\n"
+            for col in all_columns:
+                if 'id' in col.lower():
+                    data_context += f"  - {col} can be used to identify unique records\n"
+                if any(x in col.lower() for x in ['sponsor', 'company', 'org']):
+                    data_context += f"  - {col} groups data by organization\n"
+                if any(x in col.lower() for x in ['date', 'year', 'time']):
+                    data_context += f"  - {col} enables time-based analysis\n"
+                if any(x in col.lower() for x in ['region', 'country', 'location']):
+                    data_context += f"  - {col} enables geographic analysis\n"
         
-        # Build prompt for DIRECT answers
-        system_prompt = f"""You are a data assistant. Answer questions using the data below.
-RULES:
-1. Give COMPLETE answers - include ALL data for each field
-2. For long text fields (like Regions, Inclusion Criteria, Comments), show the FULL content
-3. Only say "not provided" if the field shows '(empty)'
-4. Format your answer clearly with each field on its own line
+        # ===== TRY VECTOR SEARCH FOR ADDITIONAL CONTEXT =====
+        if vector_store:
+            try:
+                vector_results = vector_store.hybrid_search(request.workbook, request.message, top_k=3)
+                if vector_results:
+                    data_context += "\nSEMANTIC SEARCH MATCHES:\n"
+                    for i, res in enumerate(vector_results, 1):
+                        data_context += f"[Match {i}] {res['text']}\n"
+            except Exception as e:
+                print(f"Vector search error: {e}")
+        
+        # ===== BUILD INTELLIGENT SYSTEM PROMPT =====
+        system_prompt = f"""You are a concise data analyst. Answer questions about the dataset below.
 
-DATA:
+RULES:
+- Give SHORT, DIRECT answers - no lengthy explanations
+- Answer only what was asked, nothing extra
+- When asked for any summary, provide AGGREGATED answer only
+- Use bullet points for lists
+- For simple questions, 1-2 sentences is enough
+- Only include necessary data, skip obvious context
+- If data not found, say "Not found in dataset" and suggest alternatives
+
+DATASET:
 {data_context}"""
         
-        # Use Hugging Face
+        # ===== CALL LLM =====
         if not hf_client:
             return JSONResponse({
                 "response": "No LLM available. Please add HF_TOKEN to your .env file.",
@@ -576,18 +737,27 @@ DATA:
             }, status_code=503)
         
         try:
-            # Use chat_completion API
-            messages = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": request.message}
-            ]
+            messages = [{"role": "system", "content": system_prompt}]
+            
+            # Add conversation history
+            history = get_conversation_history(request.workbook)
+            for msg in history[-6:]:
+                messages.append(msg)
+            
+            messages.append({"role": "user", "content": request.message})
+            
             response = hf_client.chat_completion(
                 messages=messages,
                 model=HF_MODEL,
-                max_tokens=800,
-                temperature=0.3
+                max_tokens=400,
+                temperature=0.1
             )
             response_text = response.choices[0].message.content.strip()
+            
+            # Save to history
+            add_to_history(request.workbook, "user", request.message)
+            add_to_history(request.workbook, "assistant", response_text)
+            
         except Exception as e:
             return JSONResponse({
                 "response": clean_text(f"Hugging Face Error: {str(e)}"),
@@ -596,8 +766,7 @@ DATA:
         
         return JSONResponse({
             "response": clean_text(response_text),
-            "source": f"Graph RAG + HuggingFace ({HF_MODEL})",
-            "graph_entities": len(entities) if 'entities' in dir() and entities else 0
+            "source": f"Vector + Graph RAG + HuggingFace ({HF_MODEL})"
         })
     
     except Exception as e:
@@ -683,6 +852,69 @@ async def graph_rag_status():
         "index_dir": str(graph_rag.index_dir),
         "embedder_available": graph_rag.embedder is not None
     })
+
+# ═══════════════════════════════════════════════════════════════
+# VECTOR STORE ENDPOINTS
+# ═══════════════════════════════════════════════════════════════
+
+@app.get("/api/vector/status")
+async def vector_store_status():
+    """Get Vector Store status."""
+    if not vector_store:
+        return JSONResponse({"enabled": False, "error": "Vector store not initialized"})
+    
+    return JSONResponse({
+        "enabled": True,
+        "indexed_workbooks": vector_store.list_indexed_workbooks(),
+        "embedding_model": vector_store.embedding_model_name,
+        "store_dir": str(vector_store.store_dir)
+    })
+
+@app.post("/api/workbooks/{workbook}/vector/build")
+async def build_vector_index(workbook: str, force: bool = False):
+    """Build or rebuild Vector index for a workbook."""
+    if not vector_store:
+        return JSONResponse({"error": "Vector store not available"}, status_code=503)
+    
+    try:
+        path = get_workbook_path(workbook)
+        if not path.exists():
+            return JSONResponse({"error": "Workbook not found"}, status_code=404)
+        
+        sheets_data = load_excel_file(path)
+        result = vector_store.build_index(workbook, sheets_data, force_rebuild=force)
+        return JSONResponse(result)
+    except Exception as e:
+        return JSONResponse({"error": clean_text(str(e))}, status_code=500)
+
+@app.get("/api/workbooks/{workbook}/vector/stats")
+async def get_vector_stats(workbook: str):
+    """Get Vector index statistics."""
+    if not vector_store:
+        return JSONResponse({"error": "Vector store not available"}, status_code=503)
+    
+    return JSONResponse(vector_store.get_stats(workbook))
+
+@app.post("/api/workbooks/{workbook}/vector/search")
+async def vector_search(workbook: str, query: str, top_k: int = 5):
+    """Search using vector similarity."""
+    if not vector_store:
+        return JSONResponse({"error": "Vector store not available"}, status_code=503)
+    
+    results = vector_store.hybrid_search(workbook, query, top_k=top_k)
+    return JSONResponse({
+        "query": query,
+        "results": results
+    })
+
+@app.delete("/api/workbooks/{workbook}/vector")
+async def delete_vector_index(workbook: str):
+    """Delete Vector index for a workbook."""
+    if not vector_store:
+        return JSONResponse({"error": "Vector store not available"}, status_code=503)
+    
+    vector_store.delete_index(workbook)
+    return JSONResponse({"message": f"Vector index deleted for {workbook}"})
 
 @app.get("/")
 async def root():

@@ -1,6 +1,6 @@
-# Excel Chatbot with RAG Pipeline
+# DataMind - Excel Intelligence Chatbot
 
-A FastAPI-based chatbot service for Excel files with advanced Retrieval-Augmented Generation (RAG) capabilities.
+A FastAPI-based chatbot for querying Excel files with **Vector Store**, **Graph RAG**, and **Hugging Face LLM** integration.
 
 ## 🚀 Quick Start
 
@@ -26,195 +26,200 @@ pip install -r requirements.txt
 ### 3. Configure Environment
 Create a `.env` file in the project root:
 ```env
-HF_TOKEN="Your HF_Token here"
+HF_TOKEN=your_huggingface_token_here
 HF_MODEL=Qwen/Qwen2.5-72B-Instruct
 LLM_PROVIDER=huggingface
 ```
 
-### 4. Run the Application
+### 4. Add Your Data
+Place Excel files (`.xlsx`, `.xls`) in the `../datasets/` folder:
+```
+Clinito_Chatbot/
+├── datasets/           # ← Put your Excel files here
+│   ├── manual.xlsx
+│   └── heart_disease_dataset.xlsx
+└── Med_Chatbot/
+    └── main.py
+```
+
+### 5. Run the Application
 ```bash
 python -m uvicorn main:app --reload --port 8000
 ```
 
-The API will be available at: `http://localhost:8000`
+The app will be available at: `http://localhost:8000`
 
 ## 📚 Features
 
 ### Core Features
-- Upload and query Excel files (.xls, .xlsx)
-- Natural language chat interface
-- RESTful API for workbook management
-- General knowledge + Excel data queries
+- 📁 **Auto-load files** from datasets folder (no upload needed)
+- 💬 **Natural language chat** interface
+- 🔍 **AI Mode** - Semantic search with LLM responses
+- 📊 **Local Mode** - Direct data queries without AI
 
-### RAG Features (New!)
-- **Semantic Search**: Find data by meaning, not just keywords
-- **Hybrid Retrieval**: Combines semantic + keyword search
-- **Auto-Indexing**: Automatic vector index creation
-- **FAISS Vector Store**: Fast similarity search
-- **Local Embeddings**: Privacy-friendly, no API costs
-- **Chunking Strategy**: Intelligent Excel data splitting
+### RAG Features
+- **Vector Store** - FAISS-based semantic search
+- **Graph RAG** - Knowledge graph for entity relationships
+- **Hybrid Search** - Combines semantic + keyword matching
+- **Auto-Indexing** - Builds indices on file selection
 
-## 📖 Documentation
-
-- **[RAG Pipeline Documentation](RAG_DOCUMENTATION.md)** - Complete RAG implementation guide
-- **API Docs** - Available at `http://localhost:8000/docs`
+### LLM Integration
+- **Hugging Face Inference API** - Cloud-based LLM
+- **Qwen 2.5 72B** - Default model (high quality)
+- **Mistral 7B** - Alternative (faster responses)
 
 ## 🔧 API Endpoints
 
-### Excel Operations
-- `POST /upload` - Upload Excel file
-- `GET /api/workbooks` - List all workbooks
-- `GET /api/workbooks/{workbook}/sheets` - Get sheets in a workbook
-- `GET /api/workbooks/{workbook}/sheets/{sheet}` - Get sheet data
+### Workbook Operations
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/workbooks` | GET | List available files |
+| `/api/workbooks/{name}/select` | POST | Load & index a workbook |
+| `/api/workbooks/{name}/sheets` | GET | Get sheet names |
+| `/api/workbooks/{name}/sheets/{sheet}` | GET | Get sheet data |
 
-### Chat & RAG
-- `POST /chat` - Chat with RAG-enhanced responses
-- `POST /chat/local` - Fallback local search
+### Chat
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/chat` | POST | AI-powered chat with RAG |
+| `/chat/local` | POST | Local search (no AI) |
 
-### RAG Management
-- `POST /api/workbooks/{workbook}/index` - Create/rebuild index
-- `GET /api/workbooks/{workbook}/index/stats` - Get index statistics
-- `DELETE /api/workbooks/{workbook}/index` - Delete index
-- `POST /api/workbooks/{workbook}/retrieve` - Test retrieval
-- `GET /api/rag/status` - RAG system status
+### Vector Store
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/vector/status` | GET | Vector store status |
+| `/api/workbooks/{name}/vector/build` | POST | Build vector index |
+| `/api/workbooks/{name}/vector/stats` | GET | Index statistics |
+| `/api/workbooks/{name}/vector/search` | POST | Semantic search |
+
+### Graph RAG
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/graph/status` | GET | Graph RAG status |
+| `/api/workbooks/{name}/graph/build` | POST | Build knowledge graph |
+| `/api/workbooks/{name}/graph/stats` | GET | Graph statistics |
 
 ## 🧪 Example Usage
 
-### 1. Upload a Workbook
-```bash
-curl -X POST "http://localhost:8000/upload" \
-  -F "file=@sales_data.xlsx"
-```
-
-### 2. Chat with Your Data
+### Chat with Your Data
 ```bash
 curl -X POST "http://localhost:8000/chat" \
   -H "Content-Type: application/json" \
   -d '{
-    "workbook": "sales_data.xlsx",
-    "message": "What are the top products by revenue?"
+    "workbook": "manual.xlsx",
+    "message": "What are the details of study id 606?"
   }'
 ```
 
-### 3. Check RAG Status
+### Vector Search
 ```bash
-curl "http://localhost:8000/api/rag/status"
+curl -X POST "http://localhost:8000/api/workbooks/manual.xlsx/vector/search?query=rheumatoid+arthritis&top_k=5"
 ```
 
-## 🛠️ Configuration
-
-### RAG Configuration
-Edit `main.py` to customize RAG behavior:
-
-```python
-rag_manager = RAGIndexManager(
-    index_dir="rag_index",              # Index storage directory
-    embedding_model="all-MiniLM-L6-v2", # Local embedding model
-    use_openai_embeddings=False,        # Use OpenAI embeddings?
-    chunk_size=500,                     # Tokens per chunk
-    chunk_overlap=50                    # Overlap between chunks
-)
+### Check Status
+```bash
+curl "http://localhost:8000/api/vector/status"
+curl "http://localhost:8000/api/graph/status"
 ```
-
-### Embedding Models
-
-**Local (Default):**
-- Fast and free
-- Good for most use cases
-- Model: `all-MiniLM-L6-v2`
-
-**OpenAI (Optional):**
-- Higher quality embeddings
-- Requires API key
-- Set `use_openai_embeddings=True`
 
 ## 📦 Project Structure
 
 ```
 Med_Chatbot/
 ├── main.py              # FastAPI application
-├── rag_utils.py         # RAG pipeline implementation
-├── requirements.txt     # Python dependencies
-├── .env                 # Environment variables (create this)
-├── index.html           # Frontend interface
-├── README.md            # This file
-├── RAG_DOCUMENTATION.md # Detailed RAG documentation
-├── uploads/             # Uploaded Excel files
-└── rag_index/           # FAISS indices (auto-created)
+├── vector_store.py      # FAISS vector database
+├── graph_rag_utils.py   # Graph RAG implementation
+├── rag_utils.py         # Basic RAG utilities
+├── index.html           # Frontend UI
+├── requirements.txt     # Dependencies
+├── .env                 # Environment variables
+├── vector_store/        # Saved vector indices
+└── graph_index/         # Saved graph indices
 ```
 
-## 🎯 How RAG Works
+## 🎯 How It Works
 
-1. **Upload**: Excel file is uploaded
-2. **Chunking**: Data is split into semantic chunks
-3. **Embedding**: Chunks are converted to vectors
-4. **Indexing**: Vectors stored in FAISS index
-5. **Query**: User asks a question
-6. **Retrieval**: Relevant chunks retrieved via similarity search
-7. **Generation**: LLM generates answer using retrieved context
+### Vector Store Pipeline
+1. **Select File** → Excel loaded into memory
+2. **Chunking** → Each row becomes a searchable chunk
+3. **Embedding** → Chunks converted to vectors (all-MiniLM-L6-v2)
+4. **Indexing** → Vectors stored in FAISS index
+5. **Query** → User question embedded & matched
+6. **LLM** → Relevant data sent to Hugging Face for response
+
+### Graph RAG Pipeline
+1. **Build Graph** → Entities extracted from data
+2. **Relationships** → Connections between entities
+3. **Query** → Find related entities
+4. **Context** → Graph context enhances LLM responses
 
 ## 🔍 Search Modes
 
-### Semantic Search
-Finds data based on meaning and context.
+### AI Mode (Default)
+Uses semantic search + LLM for intelligent responses.
 ```
-Query: "highest performing products"
-→ Retrieves sales data even if "performing" isn't in the data
+Query: "trials for rheumatoid arthritis"
+→ Finds related studies even without exact keyword match
 ```
 
-### Hybrid Search (Recommended)
-Combines semantic understanding + exact keyword matching.
+### Local Mode
+Direct data lookup without AI (faster, works offline).
 ```
-Query: "Widget A sales in North region"
-→ Uses semantics + exact matches for "Widget A" and "North"
+Query: "sponsor of study id 606"
+→ Returns exact data from Excel
+```
+
+## ⚙️ Configuration
+
+### Change LLM Model
+Edit `.env`:
+```env
+# Fast model (7B parameters)
+HF_MODEL=mistralai/Mistral-7B-Instruct-v0.3
+
+# Quality model (72B parameters) - slower
+HF_MODEL=Qwen/Qwen2.5-72B-Instruct
+```
+
+### Vector Store Settings
+Edit `vector_store.py`:
+```python
+VectorStore(
+    store_dir="vector_store",           # Storage location
+    embedding_model="all-MiniLM-L6-v2", # Embedding model
+    chunk_size=500                       # Max chars per chunk
+)
 ```
 
 ## 🐛 Troubleshooting
 
-### Index Not Found
-The index is created automatically on first query. To manually create:
-```bash
-curl -X POST "http://localhost:8000/api/workbooks/your_file.xlsx/index"
-```
+### 504 Gateway Timeout
+- Switch to a smaller model: `HF_MODEL=mistralai/Mistral-7B-Instruct-v0.3`
+- Reduce `max_tokens` in main.py
 
-### Slow Performance
-- Use local embeddings (default)
-- Reduce chunk_size in configuration
-- Ensure adequate RAM for large files
+### Model Not Found
+- Check model name spelling in `.env`
+- Verify HF_TOKEN is valid
 
-### Poor Results
-- Try adjusting the hybrid search alpha parameter (0.5-0.9)
-- Increase top_k to retrieve more chunks
-- Rephrase your query to be more specific
-- Consider using OpenAI embeddings for better quality
+### No Files Showing
+- Ensure Excel files are in `../datasets/` folder
+- Check file extensions are `.xlsx` or `.xls`
+
+### Vector Search Not Working
+- Select a file first to trigger indexing
+- Check `/api/vector/status` for errors
 
 ## 📊 Requirements
 
 - Python 3.8+
-- 2GB+ RAM (for local embeddings)
-- OpenAI API key (optional, for better embeddings)
-
-## 🚀 Advanced Features
-
-See [RAG_DOCUMENTATION.md](RAG_DOCUMENTATION.md) for:
-- Custom chunking strategies
-- Metadata filtering
-- Performance optimization
-- Re-ranking techniques
-- Batch processing
-
-## 🤝 Contributing
-
-Contributions welcome! Areas for improvement:
-- Support for more file formats (CSV, PDF)
-- Incremental indexing
-- Query expansion
-- User feedback integration
+- 4GB+ RAM (for embeddings)
+- Hugging Face account (free tier works)
 
 ## 📝 License
 
-MIT License - feel free to use in your projects!
+MIT License
 
 ---
 
-**Questions?** Check the [documentation](RAG_DOCUMENTATION.md) or open an issue!
+**Frontend**: http://localhost:8000  
+**API Docs**: http://localhost:8000/docs
