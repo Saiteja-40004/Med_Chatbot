@@ -31,7 +31,7 @@ OPENAI_API_KEY=your_openai_api_key_here
 
 ### 4. Run the Application
 ```bash
-python -m uvicorn main:app --reload
+python -m uvicorn main:app --reload --port 8000
 ```
 
 The API will be available at: `http://localhost:8000`

@@ -624,23 +624,13 @@
                 <h2><i class="fas fa-file-excel"></i> Data Files</h2>
             </div>
             
-            <div class="upload-section">
-                <label><i class="fas fa-cloud-upload-alt"></i> Upload Excel</label>
-                <div class="file-input-wrapper">
-                    <input type="file" id="fileInput" accept=".xlsx,.xls" />
-                    <label class="file-input-label" for="fileInput">
-                        <i class="fas fa-plus"></i> Choose File
-                    </label>
-                </div>
-                <div id="uploadStatus" class="upload-status"></div>
-            </div>
-
             <div class="workbooks-section">
-                <h3><i class="fas fa-list"></i> Recent Files</h3>
+                <h3><i class="fas fa-database"></i> Available Files</h3>
                 <ul id="workbooksList" class="workbooks-list"></ul>
                 <div id="emptyWorkbooks" class="empty-workbooks" style="display: none;">
-                    No files uploaded yet
+                    No files in data folder
                 </div>
+                <p class="data-folder-note" style="font-size: 0.75rem; color: #7f8c9a; margin-top: 1rem;"><i class="fas fa-folder-open"></i> Files loaded from datasets folder</p>
             </div>
         </div>
 
@@ -672,7 +662,7 @@
                 <div class="empty-state">
                     <div class="empty-state-icon">💡</div>
                     <h3>Welcome to DataMind</h3>
-                    <p>Upload an Excel file to start querying your data with AI-powered insights</p>
+                    <p>Select a file to start querying your data with AI-powered insights</p>
                 </div>
             </div>
 
@@ -699,8 +689,6 @@
         let useAIMode = true;
 
         // Elements
-        const fileInput = document.getElementById('fileInput');
-        const uploadStatus = document.getElementById('uploadStatus');
         const workbooksList = document.getElementById('workbooksList');
         const emptyWorkbooks = document.getElementById('emptyWorkbooks');
         const chatMessages = document.getElementById('chatMessages');
@@ -713,9 +701,6 @@
 
         // Load workbooks on startup
         loadWorkbooks();
-
-        // File upload
-        fileInput.addEventListener('change', handleFileUpload);
 
         // Chat functionality
         sendBtn.addEventListener('click', sendMessage);
@@ -807,40 +792,6 @@
                 sendBtn.disabled = false;
                 addMessage('bot', `<i class="fas fa-exclamation-circle"></i> Ready to query <strong>${wb}</strong>`);
             });
-        }
-
-        async function handleFileUpload(e) {
-            const file = e.target.files[0];
-            if (!file) return;
-
-            const formData = new FormData();
-            formData.append('file', file);
-
-            uploadStatus.textContent = '⏳ Uploading...';
-            uploadStatus.className = 'upload-status';
-
-            try {
-                const res = await fetch(`${API_BASE}/upload`, {
-                    method: 'POST',
-                    body: formData
-                });
-
-                if (res.ok) {
-                    const data = await res.json();
-                    uploadStatus.textContent = '✅ Uploaded successfully!';
-                    uploadStatus.className = 'upload-status success';
-                    fileInput.value = '';
-                    setTimeout(() => loadWorkbooks(), 500);
-                } else {
-                    const errorData = await res.json();
-                    uploadStatus.textContent = `❌ ${errorData.detail || 'Upload failed'}`;
-                    uploadStatus.className = 'upload-status error';
-                }
-            } catch (error) {
-                console.error('Upload error:', error);
-                uploadStatus.textContent = `❌ ${error.message}`;
-                uploadStatus.className = 'upload-status error';
-            }
         }
 
         async function sendMessage() {
