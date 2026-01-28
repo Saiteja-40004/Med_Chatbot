@@ -26,7 +26,9 @@ pip install -r requirements.txt
 ### 3. Configure Environment
 Create a `.env` file in the project root:
 ```env
-OPENAI_API_KEY=your_openai_api_key_here
+HF_TOKEN="Your HF_Token here"
+HF_MODEL=Qwen/Qwen2.5-72B-Instruct
+LLM_PROVIDER=huggingface
 ```
 
 ### 4. Run the Application
