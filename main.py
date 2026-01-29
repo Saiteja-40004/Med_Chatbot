@@ -719,10 +719,11 @@ async def chat_ai(request: ChatRequest):
 
 RULES:
 - Give SHORT, DIRECT answers - no lengthy explanations
+- Give a DETAILED EXPLANATION only if specifically asked
 - Answer only what was asked, nothing extra
 - When asked for any summary, provide AGGREGATED answer only
 - Use bullet points for lists
-- For simple questions, 1-2 sentences is enough
+- For simple questions, 1-2 sentences OF precise answer is enough
 - Only include necessary data, skip obvious context
 - If data not found, say "Not found in dataset" and suggest alternatives
 
