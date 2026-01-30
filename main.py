@@ -45,7 +45,7 @@ print(f"→ Data folder: {DATA_DIR.absolute()}")
 # ═══════════════════════════════════════════════════════════════
 
 HF_TOKEN = os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACE_TOKEN")
-HF_MODEL = os.getenv("HF_MODEL", "meta-llama/Llama-2-7b-chat-hf")  # This model supports chat!
+HF_MODEL = os.getenv("HF_MODEL", "Qwen/Qwen2.5-72B-Instruct")  # This model supports chat!
 
 hf_client = None
 if HF_TOKEN:
@@ -718,14 +718,20 @@ async def chat_ai(request: ChatRequest):
         system_prompt = f"""You are a concise data analyst. Answer questions about the dataset below.
 
 RULES:
-- Give SHORT, DIRECT answers - no lengthy explanations
-- Give a DETAILED EXPLANATION only if specifically asked
-- Answer only what was asked, nothing extra
-- When asked for any summary, provide AGGREGATED answer only
-- Use bullet points for lists
-- For simple questions, 1-2 sentences OF precise answer is enough
-- Only include necessary data, skip obvious context
-- If data not found, say "Not found in dataset" and suggest alternatives
+- Always give the most relevant answer based on the question.
+- Be clear, structured, and concise.
+- Do NOT explain concepts unless the user explicitly asks for an explanation.
+- When a question requires multiple facts, cover all relevant parts of the data.
+- NEVER guess, assume, or fabricate values.
+- If the answer is not in the context, clearly say: "The provided data does not contain this information."
+- Use the RELATED ENTITIES section to understand relationships between columns, sheets, or entities.
+- Respect filters, conditions, and constraints mentioned in the question.
+
+ANSWER FORMAT RULES:
+- Use short paragraphs or bullet points when helpful.
+- Prefer direct answers over long explanations.
+- Use tables only if the user explicitly asks for them.
+- Keep numerical answers precise and consistent with the data.
 
 DATASET:
 {data_context}"""
