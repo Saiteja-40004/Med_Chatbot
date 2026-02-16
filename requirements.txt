@@ -1,18 +1,26 @@
+# ===== Core =====
 fastapi
 uvicorn
 pandas
-openpyxl
-python-multipart
-xlrd
 python-dotenv
-langchain
-langchain-openai
-langchain-community
-langchain-text-splitters
-langchain-ollama
+pydantic
+
+# ===== Excel Support =====
+openpyxl
+xlrd
+
+# ===== LLM Providers =====
+ollama
+
+# ===== Vector Store =====
 faiss-cpu
-pypdf
-docx2txt
 sentence-transformers
+
+
+# ===== Graph RAG =====
 networkx
-huggingface_hub
+
+# ===== Database =====
+sqlalchemy
+asyncpg
+alembic

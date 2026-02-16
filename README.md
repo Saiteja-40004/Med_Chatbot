@@ -1,6 +1,6 @@
 # DataMind - Excel Intelligence Chatbot
 
-A FastAPI-based chatbot for querying Excel files with **Vector Store**, **Graph RAG**, and **Hugging Face LLM** integration.
+A FastAPI-based chatbot for querying Excel files with **Vector Store**, **Graph RAG**, and **Ollama LLM** integration.
 
 ## 🚀 Quick Start
 
@@ -23,15 +23,20 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 3. Configure Environment
-Create a `.env` file in the project root:
-```env
-HF_TOKEN=your_huggingface_token_here
-HF_MODEL=Qwen/Qwen2.5-72B-Instruct
-LLM_PROVIDER=huggingface
+### 3. Install & Setup Ollama
+Download and install Ollama from [ollama.ai](https://ollama.ai), then pull the model:
+```bash
+ollama pull llama3.2:1b
 ```
 
-### 4. Add Your Data
+### 4. Configure Environment (Optional)
+Create a `.env` file in the project root to customize:
+```env
+# Ollama Model (default: llama3.2:1b)
+OLLAMA_MODEL=llama3.1:8b
+```
+
+### 5. Add Your Data
 Place Excel files (`.xlsx`, `.xls`) in the `../datasets/` folder:
 ```
 Clinito_Chatbot/
@@ -42,12 +47,12 @@ Clinito_Chatbot/
     └── main.py
 ```
 
-### 5. Run the Application
+### 6. Start the Application
 ```bash
-python -m uvicorn main:app --reload --port 8000
+uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-The app will be available at: `http://localhost:8000`
+The app will be available at: **http://localhost:8000**
 
 ## 📚 Features
 
@@ -56,17 +61,27 @@ The app will be available at: `http://localhost:8000`
 - 💬 **Natural language chat** interface
 - 🔍 **AI Mode** - Semantic search with LLM responses
 - 📊 **Local Mode** - Direct data queries without AI
+- ⚡ **Response caching** - Instant repeat queries
+- 💾 **Conversation history** - Context-aware follow-up questions
 
-### RAG Features
-- **Vector Store** - FAISS-based semantic search
-- **Graph RAG** - Knowledge graph for entity relationships
-- **Hybrid Search** - Combines semantic + keyword matching
-- **Auto-Indexing** - Builds indices on file selection
+### RAG Features (Used in Chat)
+| Feature | Description |
+|---------|-------------|
+| **Vector Store** | FAISS-based semantic search with `all-MiniLM-L6-v2` embeddings |
+| **Graph RAG** | Knowledge graph for entity relationships |
+| **Hybrid Search** | Combines semantic + keyword matching |
+| **Auto-Indexing** | Builds indices on startup |
 
 ### LLM Integration
-- **Hugging Face Inference API** - Cloud-based LLM
-- **Qwen 2.5 72B** - Default model (high quality)
-- **Mistral 7B** - Alternative (faster responses)
+| Provider | Model | Notes |
+|----------|-------|-------|
+| **Ollama** (local) | `llama 3.2` | Runs locally, no API key needed |
+
+**Alternative models** (faster, if qwen2,5 is slow):
+```bash
+ollama pull llama3.2:3b   # Faster, smaller
+ollama pull llama3.2:1b   # Fastest, lightweight
+```
 
 ## 🔧 API Endpoints
 
@@ -76,12 +91,11 @@ The app will be available at: `http://localhost:8000`
 | `/api/workbooks` | GET | List available files |
 | `/api/workbooks/{name}/select` | POST | Load & index a workbook |
 | `/api/workbooks/{name}/sheets` | GET | Get sheet names |
-| `/api/workbooks/{name}/sheets/{sheet}` | GET | Get sheet data |
 
 ### Chat
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/chat` | POST | AI-powered chat with RAG |
+| `/chat` | POST | AI-powered chat with Vector + Graph RAG |
 | `/chat/local` | POST | Local search (no AI) |
 
 ### Vector Store
@@ -99,6 +113,14 @@ The app will be available at: `http://localhost:8000`
 | `/api/workbooks/{name}/graph/build` | POST | Build knowledge graph |
 | `/api/workbooks/{name}/graph/stats` | GET | Graph statistics |
 
+### Cache & History
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/api/cache/stats` | GET | Cache statistics |
+| `/api/cache` | DELETE | Clear response cache |
+| `/api/workbooks/{name}/history` | GET | Get conversation history |
+| `/api/workbooks/{name}/history` | DELETE | Clear history |
+
 ## 🧪 Example Usage
 
 ### Chat with Your Data
@@ -106,9 +128,17 @@ The app will be available at: `http://localhost:8000`
 curl -X POST "http://localhost:8000/chat" \
   -H "Content-Type: application/json" \
   -d '{
-    "workbook": "manual.xlsx",
-    "message": "What are the details of study id 606?"
+    "workbook": "heart_disease_dataset.xlsx",
+    "message": "What is the average age of patients?"
   }'
+```
+
+**Response:**
+```json
+{
+  "response": "The average age of patients is 54.4 years.",
+  "source": "AI (llama3) + Vector+Graph RAG"
+}
 ```
 
 ### Vector Search
@@ -132,88 +162,106 @@ Med_Chatbot/
 ├── rag_utils.py         # Basic RAG utilities
 ├── index.html           # Frontend UI
 ├── requirements.txt     # Dependencies
-├── .env                 # Environment variables
-├── vector_store/        # Saved vector indices
-└── graph_index/         # Saved graph indices
+├── .env                 # Environment variables (optional)
+├── vector_store/        # Saved vector indices (auto-created)
+└── graph_index/         # Saved graph indices (auto-created)
 ```
 
 ## 🎯 How It Works
 
-### Vector Store Pipeline
-1. **Select File** → Excel loaded into memory
-2. **Chunking** → Each row becomes a searchable chunk
-3. **Embedding** → Chunks converted to vectors (all-MiniLM-L6-v2)
-4. **Indexing** → Vectors stored in FAISS index
-5. **Query** → User question embedded & matched
-6. **LLM** → Relevant data sent to Hugging Face for response
-
-### Graph RAG Pipeline
-1. **Build Graph** → Entities extracted from data
-2. **Relationships** → Connections between entities
-3. **Query** → Find related entities
-4. **Context** → Graph context enhances LLM responses
-
-## 🔍 Search Modes
-
-### AI Mode (Default)
-Uses semantic search + LLM for intelligent responses.
+### Chat Pipeline (AI Mode)
 ```
-Query: "trials for rheumatoid arthritis"
-→ Finds related studies even without exact keyword match
+User Query
+    ↓
+┌─────────────────────────────────────┐
+│  1. Check Cache (instant if found)  │
+├─────────────────────────────────────┤
+│  2. Load Excel Data                 │
+├─────────────────────────────────────┤
+│  3. Vector Search (semantic match)  │
+├─────────────────────────────────────┤
+│  4. Graph RAG (entity relations)    │
+├─────────────────────────────────────┤
+│  5. Build Context                   │
+├─────────────────────────────────────┤
+│  6. LLM (Ollama - llama3.2:1b)      │
+├─────────────────────────────────────┤
+│  7. Cache Response                  │
+└─────────────────────────────────────┘
+    ↓
+Response with Source Info
 ```
 
-### Local Mode
-Direct data lookup without AI (faster, works offline).
-```
-Query: "sponsor of study id 606"
-→ Returns exact data from Excel
-```
+### Vector Store
+- **Chunking**: Each row → searchable chunk
+- **Embedding**: `all-MiniLM-L6-v2` (384 dimensions)
+- **Index**: FAISS for fast similarity search
+- **Hybrid**: Combines semantic + keyword matching
+
+### Graph RAG
+- **Entities**: Extracted from column values
+- **Relationships**: Connected via shared rows
+- **Query**: Find related entities to enrich context
 
 ## ⚙️ Configuration
 
-### Change LLM Model
+### Change Ollama Model
 Edit `.env`:
 ```env
-# Fast model (7B parameters)
-HF_MODEL=mistralai/Mistral-7B-Instruct-v0.3
-
-# Quality model (72B parameters) - slower
-HF_MODEL=Qwen/Qwen2.5-72B-Instruct
+OLLAMA_MODEL=llama3.2:1b
 ```
 
-### Vector Store Settings
-Edit `vector_store.py`:
-```python
-VectorStore(
-    store_dir="vector_store",           # Storage location
-    embedding_model="all-MiniLM-L6-v2", # Embedding model
-    chunk_size=500                       # Max chars per chunk
-)
-```
+### Available Ollama Models
+| Model | Size | Speed | Quality |
+|-------|------|-------|---------|
+| `llama3.1:8b` | 4.9 GB | ⚡ | Best |
+| `llama3.2:3b` | 2.0 GB | ⚡⚡ | Good |
+| `llama3.2:1b` | 1.3 GB | ⚡⚡⚡ | Basic |
 
 ## 🐛 Troubleshooting
 
-### 504 Gateway Timeout
-- Switch to a smaller model: `HF_MODEL=mistralai/Mistral-7B-Instruct-v0.3`
-- Reduce `max_tokens` in main.py
+### "No LLM available"
+- Make sure Ollama is running: `ollama serve`
+- Check if model is installed: `ollama list`
+- Pull the model if missing: `ollama pull llama3.2:1b`
 
-### Model Not Found
-- Check model name spelling in `.env`
-- Verify HF_TOKEN is valid
+### Slow Responses
+- Use a smaller model: `ollama pull llama3.2:1b`
+- Update `.env`: `OLLAMA_MODEL=llama3.2:1b`
+- Responses are cached - repeat queries are instant
+
+### Ollama Connection Error
+- Start Ollama server: `ollama serve`
+- Check if port 11434 is available
+- Restart Ollama if needed
 
 ### No Files Showing
 - Ensure Excel files are in `../datasets/` folder
 - Check file extensions are `.xlsx` or `.xls`
+- Files starting with `~$` (temp files) are ignored
 
-### Vector Search Not Working
-- Select a file first to trigger indexing
-- Check `/api/vector/status` for errors
+### Vector/Graph Not Working
+- Check startup logs for indexing errors
+- Visit `/api/vector/status` and `/api/graph/status`
+- Rebuild index: POST `/api/workbooks/{name}/vector/build`
+
+### Port Already in Use
+```bash
+# Windows - Find and kill process on port 8000
+netstat -ano | findstr :8000
+taskkill /PID <PID> /F
+
+# Linux/Mac
+lsof -i :8000
+kill -9 <PID>
+```
 
 ## 📊 Requirements
 
 - Python 3.8+
 - 4GB+ RAM (for embeddings)
-- Hugging Face account (free tier works)
+- Ollama installed locally
+- ~5GB disk space (for Ollama model)
 
 ## 📝 License
 
@@ -223,3 +271,4 @@ MIT License
 
 **Frontend**: http://localhost:8000  
 **API Docs**: http://localhost:8000/docs
+

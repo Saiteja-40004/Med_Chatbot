@@ -3,8 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>DataMind - Excel Intelligence Assistant</title>
+    <title>DataMind - AI Data Intelligence</title>
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
     <style>
         * {
             margin: 0;
@@ -13,213 +14,308 @@
         }
 
         :root {
-            --primary: #6366f1;
-            --primary-dark: #4f46e5;
-            --primary-light: #e0e7ff;
-            --secondary: #08b981;
+            --primary: #8b5cf6;
+            --primary-dark: #7c3aed;
+            --primary-light: #ede9fe;
+            --primary-glow: rgba(139, 92, 246, 0.4);
+            --secondary: #06d6a0;
+            --secondary-light: #d1fae5;
+            --accent: #f472b6;
+            --accent-light: #fce7f3;
             --danger: #ef4444;
-            --warning: #f59e0b;
-            --text-primary: #1f2937;
-            --text-secondary: #6b7280;
-            --bg-light: #f9fafb;
-            --border: #e5e7eb;
-            --shadow: 0 4px 6px rgba(0, 0, 0, 0.07), 0 10px 20px rgba(0, 0, 0, 0.05);
-            --shadow-lg: 0 10px 25px rgba(0, 0, 0, 0.1);
+            --warning: #fbbf24;
+            --text-primary: #0f172a;
+            --text-secondary: #64748b;
+            --text-muted: #94a3b8;
+            --bg-primary: #0f0f23;
+            --bg-secondary: #1a1a2e;
+            --bg-tertiary: #16213e;
+            --bg-card: rgba(255, 255, 255, 0.03);
+            --bg-glass: rgba(255, 255, 255, 0.05);
+            --border-glass: rgba(255, 255, 255, 0.1);
+            --shadow-glow: 0 0 40px rgba(139, 92, 246, 0.15);
+        }
+
+        @keyframes gradientShift {
+            0% { background-position: 0% 50%; }
+            50% { background-position: 100% 50%; }
+            100% { background-position: 0% 50%; }
+        }
+
+        @keyframes float {
+            0%, 100% { transform: translateY(0px); }
+            50% { transform: translateY(-10px); }
+        }
+
+        @keyframes pulse-ring {
+            0% { transform: scale(0.8); opacity: 1; }
+            100% { transform: scale(2); opacity: 0; }
+        }
+
+        @keyframes shimmer {
+            0% { background-position: -200% 0; }
+            100% { background-position: 200% 0; }
+        }
+
+        @keyframes fadeInUp {
+            from { opacity: 0; transform: translateY(20px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+
+        @keyframes typing {
+            0%, 60%, 100% { transform: translateY(0); }
+            30% { transform: translateY(-5px); }
         }
 
         body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Roboto', 'Oxygen', 'Ubuntu', sans-serif;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            background: var(--bg-primary);
             min-height: 100vh;
             display: flex;
             align-items: center;
             justify-content: center;
-            padding: 16px;
-            color: var(--text-primary);
+            padding: 20px;
+            color: white;
+            overflow: hidden;
+        }
+
+        /* Animated background */
+        body::before {
+            content: '';
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            background: 
+                radial-gradient(circle at 20% 80%, rgba(139, 92, 246, 0.15) 0%, transparent 50%),
+                radial-gradient(circle at 80% 20%, rgba(6, 214, 160, 0.1) 0%, transparent 50%),
+                radial-gradient(circle at 40% 40%, rgba(244, 114, 182, 0.08) 0%, transparent 40%);
+            z-index: -1;
         }
 
         .container {
             display: flex;
             width: 100%;
-            max-width: 1400px;
-            height: 92vh;
-            background: white;
-            border-radius: 16px;
-            box-shadow: var(--shadow-lg);
+            max-width: 1500px;
+            height: 94vh;
+            background: var(--bg-secondary);
+            border-radius: 24px;
+            box-shadow: var(--shadow-glow), 0 25px 50px rgba(0, 0, 0, 0.5);
             overflow: hidden;
+            border: 1px solid var(--border-glass);
+            backdrop-filter: blur(10px);
         }
 
         /* ===== SIDEBAR ===== */
         .sidebar {
-            width: 320px;
-            background: linear-gradient(180deg, #ffffff 0%, #f9fafb 100%);
-            border-right: 1px solid var(--border);
+            width: 300px;
+            background: linear-gradient(180deg, var(--bg-tertiary) 0%, var(--bg-secondary) 100%);
+            border-right: 1px solid var(--border-glass);
             display: flex;
             flex-direction: column;
-            overflow-y: auto;
-            scrollbar-width: thin;
+            position: relative;
         }
 
-        .sidebar::-webkit-scrollbar {
-            width: 6px;
+        .sidebar::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            right: 0;
+            width: 1px;
+            height: 100%;
+            background: linear-gradient(180deg, var(--primary) 0%, transparent 50%, var(--secondary) 100%);
+            opacity: 0.5;
         }
 
-        .sidebar::-webkit-scrollbar-track {
-            background: transparent;
+        .logo-section {
+            padding: 28px 24px;
+            border-bottom: 1px solid var(--border-glass);
+            background: var(--bg-glass);
         }
 
-        .sidebar::-webkit-scrollbar-thumb {
-            background: #d1d5db;
-            border-radius: 3px;
-        }
-
-        .sidebar-header {
-            padding: 24px 20px 12px;
-            border-bottom: 1px solid var(--border);
-        }
-
-        .sidebar-header h2 {
-            font-size: 16px;
-            font-weight: 700;
-            color: var(--text-primary);
+        .logo {
             display: flex;
             align-items: center;
-            gap: 8px;
+            gap: 14px;
         }
 
-        .upload-section {
-            padding: 20px;
-        }
-
-        .upload-section label {
-            display: block;
-            font-size: 13px;
-            font-weight: 600;
-            margin-bottom: 12px;
-            color: var(--text-secondary);
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
-        }
-
-        .file-input-wrapper {
-            position: relative;
-            overflow: hidden;
-            display: inline-block;
-            width: 100%;
-        }
-
-        .file-input-wrapper input[type=file] {
-            position: absolute;
-            left: -9999px;
-        }
-
-        .file-input-label {
+        .logo-icon {
+            width: 48px;
+            height: 48px;
+            background: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+            border-radius: 14px;
             display: flex;
             align-items: center;
             justify-content: center;
-            gap: 8px;
-            padding: 14px 16px;
-            background: var(--primary);
-            color: white;
-            border-radius: 10px;
-            cursor: pointer;
-            text-align: center;
-            font-size: 14px;
-            font-weight: 600;
-            transition: all 0.3s ease;
-            border: 2px solid transparent;
+            font-size: 22px;
+            box-shadow: 0 8px 20px rgba(139, 92, 246, 0.4);
+            animation: float 3s ease-in-out infinite;
         }
 
-        .file-input-label:hover {
-            background: var(--primary-dark);
-            transform: translateY(-2px);
-            box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3);
+        .logo-text h1 {
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 22px;
+            font-weight: 700;
+            background: linear-gradient(135deg, #fff 0%, #c4b5fd 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            letter-spacing: -0.5px;
         }
 
-        .file-input-label:active {
-            transform: translateY(0);
+        .logo-text span {
+            font-size: 11px;
+            color: var(--text-muted);
+            letter-spacing: 2px;
+            text-transform: uppercase;
         }
 
-        #uploadStatus {
-            margin-top: 10px;
-            font-size: 13px;
-            font-weight: 500;
-            color: var(--text-secondary);
-            text-align: center;
-            min-height: 20px;
-        }
-
-        #uploadStatus.success {
-            color: var(--secondary);
-            animation: slideDown 0.3s ease;
-        }
-
-        #uploadStatus.error {
-            color: var(--danger);
-            animation: slideDown 0.3s ease;
-        }
-
-        @keyframes slideDown {
-            from { opacity: 0; transform: translateY(-8px); }
-            to { opacity: 1; transform: translateY(0); }
-        }
-
-        .workbooks-section {
-            padding: 20px;
+        .files-section {
             flex: 1;
+            padding: 24px 16px;
             overflow-y: auto;
         }
 
-        .workbooks-section h3 {
-            font-size: 13px;
-            font-weight: 700;
-            margin-bottom: 12px;
-            color: var(--text-secondary);
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
+        .files-section::-webkit-scrollbar {
+            width: 4px;
         }
 
-        .workbooks-list {
+        .files-section::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        .files-section::-webkit-scrollbar-thumb {
+            background: var(--primary);
+            border-radius: 4px;
+        }
+
+        .section-title {
+            font-size: 11px;
+            font-weight: 700;
+            color: var(--text-muted);
+            text-transform: uppercase;
+            letter-spacing: 1.5px;
+            margin-bottom: 16px;
+            padding: 0 8px;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .section-title i {
+            color: var(--primary);
+        }
+
+        .files-list {
             list-style: none;
             display: flex;
             flex-direction: column;
             gap: 8px;
         }
 
-        .workbooks-list li {
-            padding: 12px 14px;
-            background: white;
-            border-radius: 10px;
+        .file-item {
+            padding: 14px 16px;
+            background: var(--bg-glass);
+            border: 1px solid transparent;
+            border-radius: 12px;
             cursor: pointer;
-            border: 1.5px solid var(--border);
-            transition: all 0.2s ease;
-            font-size: 14px;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            white-space: nowrap;
-            color: var(--text-primary);
-            font-weight: 500;
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+            display: flex;
+            align-items: center;
+            gap: 12px;
             position: relative;
+            overflow: hidden;
         }
 
-        .workbooks-list li:hover {
-            border-color: var(--primary);
-            background: var(--primary-light);
+        .file-item::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 3px;
+            height: 100%;
+            background: var(--primary);
+            opacity: 0;
+            transition: opacity 0.3s ease;
+        }
+
+        .file-item:hover {
+            background: rgba(139, 92, 246, 0.1);
+            border-color: rgba(139, 92, 246, 0.3);
             transform: translateX(4px);
         }
 
-        .workbooks-list li.active {
-            background: var(--primary);
-            color: white;
-            border-color: var(--primary);
-            box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3);
+        .file-item:hover::before {
+            opacity: 1;
         }
 
-        .empty-workbooks {
-            color: var(--text-secondary);
+        .file-item.active {
+            background: linear-gradient(135deg, rgba(139, 92, 246, 0.2) 0%, rgba(244, 114, 182, 0.1) 100%);
+            border-color: var(--primary);
+            box-shadow: 0 4px 20px rgba(139, 92, 246, 0.2);
+        }
+
+        .file-item.active::before {
+            opacity: 1;
+            background: linear-gradient(180deg, var(--primary) 0%, var(--accent) 100%);
+        }
+
+        .file-icon {
+            width: 36px;
+            height: 36px;
+            background: linear-gradient(135deg, #10b981 0%, #059669 100%);
+            border-radius: 10px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 14px;
+            flex-shrink: 0;
+        }
+
+        .file-name {
             font-size: 13px;
+            font-weight: 500;
+            color: #e2e8f0;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .file-item.active .file-name {
+            color: white;
+        }
+
+        .empty-state-sidebar {
             text-align: center;
-            padding: 20px 10px;
+            padding: 40px 20px;
+            color: var(--text-muted);
+        }
+
+        .empty-state-sidebar i {
+            font-size: 40px;
+            margin-bottom: 12px;
+            opacity: 0.3;
+        }
+
+        .sidebar-footer {
+            padding: 16px;
+            border-top: 1px solid var(--border-glass);
+            background: var(--bg-glass);
+        }
+
+        .folder-path {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-size: 11px;
+            color: var(--text-muted);
+            padding: 10px 12px;
+            background: rgba(0, 0, 0, 0.2);
+            border-radius: 8px;
+        }
+
+        .folder-path i {
+            color: var(--warning);
         }
 
         /* ===== MAIN CONTENT ===== */
@@ -227,89 +323,137 @@
             flex: 1;
             display: flex;
             flex-direction: column;
+            background: linear-gradient(180deg, var(--bg-secondary) 0%, var(--bg-primary) 100%);
         }
 
+        /* ===== CHAT HEADER ===== */
         .chat-header {
-            padding: 20px 24px;
-            background: white;
-            border-bottom: 1px solid var(--border);
+            padding: 20px 28px;
+            background: var(--bg-glass);
+            border-bottom: 1px solid var(--border-glass);
             display: flex;
             justify-content: space-between;
             align-items: center;
+            backdrop-filter: blur(10px);
         }
 
         .header-left {
             display: flex;
             align-items: center;
-            gap: 12px;
+            gap: 16px;
         }
 
-        .header-left h1 {
-            font-size: 18px;
-            font-weight: 700;
-            color: var(--text-primary);
-        }
-
-        .workbook-badge {
-            display: inline-block;
-            padding: 4px 12px;
-            background: var(--primary-light);
-            color: var(--primary);
-            border-radius: 20px;
-            font-size: 12px;
-            font-weight: 600;
-        }
-
-        .header-right {
+        .active-file-badge {
             display: flex;
-            gap: 12px;
             align-items: center;
+            gap: 10px;
+            padding: 8px 16px;
+            background: linear-gradient(135deg, rgba(139, 92, 246, 0.15) 0%, rgba(244, 114, 182, 0.1) 100%);
+            border: 1px solid rgba(139, 92, 246, 0.3);
+            border-radius: 30px;
         }
 
-        .header-controls {
+        .active-file-badge .dot {
+            width: 8px;
+            height: 8px;
+            background: var(--secondary);
+            border-radius: 50%;
+            animation: pulse-ring 2s infinite;
+            box-shadow: 0 0 10px var(--secondary);
+        }
+
+        .active-file-badge span {
+            font-size: 13px;
+            font-weight: 600;
+            color: #e2e8f0;
+        }
+
+        .header-actions {
             display: flex;
-            gap: 8px;
-            background: var(--bg-light);
-            border-radius: 10px;
-            padding: 4px;
+            gap: 10px;
         }
 
-        .toggle-mode {
-            padding: 8px 14px;
-            background: transparent;
-            color: var(--text-secondary);
-            border: none;
-            border-radius: 8px;
+        .header-btn {
+            padding: 10px 18px;
+            border: 1px solid var(--border-glass);
+            background: var(--bg-glass);
+            color: var(--text-muted);
+            border-radius: 10px;
             cursor: pointer;
             font-size: 13px;
             font-weight: 600;
-            transition: all 0.2s ease;
+            transition: all 0.3s ease;
             display: flex;
             align-items: center;
-            gap: 6px;
+            gap: 8px;
+            font-family: 'Inter', sans-serif;
         }
 
-        .toggle-mode:hover {
+        .header-btn:hover {
+            background: rgba(139, 92, 246, 0.1);
+            border-color: var(--primary);
             color: var(--primary);
-            background: white;
+            transform: translateY(-2px);
         }
 
-        .toggle-mode.active {
-            background: white;
-            color: var(--primary);
-            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.05);
+        .header-btn.new-chat:hover {
+            background: rgba(6, 214, 160, 0.1);
+            border-color: var(--secondary);
+            color: var(--secondary);
+        }
+
+        .header-btn.clear:hover {
+            background: rgba(239, 68, 68, 0.1);
+            border-color: var(--danger);
+            color: var(--danger);
+        }
+
+        .mode-toggle {
+            display: flex;
+            background: rgba(0, 0, 0, 0.3);
+            border-radius: 12px;
+            padding: 4px;
+            border: 1px solid var(--border-glass);
+        }
+
+        .mode-btn {
+            padding: 10px 18px;
+            border: none;
+            background: transparent;
+            color: var(--text-muted);
+            border-radius: 9px;
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 600;
+            transition: all 0.3s ease;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            font-family: 'Inter', sans-serif;
+        }
+
+        .mode-btn:hover {
+            color: white;
+        }
+
+        .mode-btn.active {
+            background: linear-gradient(135deg, var(--primary) 0%, var(--primary-dark) 100%);
+            color: white;
+            box-shadow: 0 4px 15px rgba(139, 92, 246, 0.4);
+        }
+
+        .mode-btn.active i {
+            animation: float 2s ease-in-out infinite;
         }
 
         /* ===== CHAT MESSAGES ===== */
         .chat-messages {
             flex: 1;
             overflow-y: auto;
-            padding: 24px;
-            background: white;
+            padding: 28px;
             display: flex;
             flex-direction: column;
-            gap: 16px;
-            scrollbar-width: thin;
+            gap: 20px;
         }
 
         .chat-messages::-webkit-scrollbar {
@@ -321,24 +465,13 @@
         }
 
         .chat-messages::-webkit-scrollbar-thumb {
-            background: #d1d5db;
+            background: var(--primary);
             border-radius: 3px;
         }
 
         .message-wrapper {
             display: flex;
-            animation: fadeIn 0.3s ease-out;
-        }
-
-        @keyframes fadeIn {
-            from {
-                opacity: 0;
-                transform: translateY(8px);
-            }
-            to {
-                opacity: 1;
-                transform: translateY(0);
-            }
+            animation: fadeInUp 0.4s ease-out;
         }
 
         .message-wrapper.user {
@@ -350,268 +483,348 @@
         }
 
         .message-container {
+            max-width: 70%;
             display: flex;
             flex-direction: column;
-            gap: 6px;
-            max-width: 65%;
+            gap: 8px;
         }
 
         .message-wrapper.user .message-container {
             align-items: flex-end;
         }
 
-        .message-wrapper.bot .message-container {
-            align-items: flex-start;
-        }
-
-        .message-content {
-            padding: 12px 16px;
+        .message-avatar {
+            width: 36px;
+            height: 36px;
             border-radius: 12px;
-            word-wrap: break-word;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 16px;
+            flex-shrink: 0;
+        }
+
+        .message-wrapper.bot .message-avatar {
+            background: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+            box-shadow: 0 4px 15px rgba(139, 92, 246, 0.3);
+        }
+
+        .message-wrapper.user .message-avatar {
+            background: linear-gradient(135deg, var(--secondary) 0%, #059669 100%);
+            box-shadow: 0 4px 15px rgba(6, 214, 160, 0.3);
+        }
+
+        .message-bubble {
+            padding: 16px 20px;
+            border-radius: 18px;
             font-size: 14px;
-            line-height: 1.5;
-            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+            line-height: 1.6;
+            position: relative;
+            white-space: pre-wrap;
+            word-break: break-word;
         }
 
-        .message-wrapper.user .message-content {
-            background: var(--primary);
+        .message-wrapper.user .message-bubble {
+            background: linear-gradient(135deg, var(--primary) 0%, var(--primary-dark) 100%);
             color: white;
-            border-bottom-right-radius: 4px;
+            border-bottom-right-radius: 6px;
+            box-shadow: 0 4px 20px rgba(139, 92, 246, 0.3);
         }
 
-        .message-wrapper.bot .message-content {
-            background: var(--bg-light);
-            color: var(--text-primary);
-            border-bottom-left-radius: 4px;
-            border: 1px solid var(--border);
+        .message-wrapper.bot .message-bubble {
+            background: var(--bg-glass);
+            color: #e2e8f0;
+            border: 1px solid var(--border-glass);
+            border-bottom-left-radius: 6px;
+            backdrop-filter: blur(10px);
         }
 
         .message-source {
-            font-size: 12px;
-            color: var(--text-secondary);
-            padding: 0 4px;
+            font-size: 11px;
+            color: var(--text-muted);
             display: flex;
             align-items: center;
-            gap: 4px;
+            gap: 6px;
+            padding: 0 4px;
         }
 
+        .message-source i {
+            font-size: 10px;
+        }
+
+        /* Loading animation */
+        .typing-indicator {
+            display: flex;
+            gap: 6px;
+            padding: 20px;
+        }
+
+        .typing-indicator span {
+            width: 10px;
+            height: 10px;
+            background: var(--primary);
+            border-radius: 50%;
+            animation: typing 1.4s infinite;
+        }
+
+        .typing-indicator span:nth-child(2) {
+            animation-delay: 0.2s;
+        }
+
+        .typing-indicator span:nth-child(3) {
+            animation-delay: 0.4s;
+        }
+
+        /* Empty state */
         .empty-state {
+            flex: 1;
             display: flex;
             flex-direction: column;
             align-items: center;
             justify-content: center;
-            flex: 1;
             text-align: center;
-            color: var(--text-secondary);
+            padding: 40px;
         }
 
-        .empty-state-icon {
-            font-size: 64px;
-            margin-bottom: 16px;
-            opacity: 0.5;
+        .empty-state-visual {
+            width: 120px;
+            height: 120px;
+            background: linear-gradient(135deg, rgba(139, 92, 246, 0.1) 0%, rgba(244, 114, 182, 0.1) 100%);
+            border-radius: 30px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            margin-bottom: 28px;
+            border: 1px solid var(--border-glass);
+            animation: float 4s ease-in-out infinite;
         }
 
-        .empty-state h3 {
-            font-size: 18px;
-            font-weight: 600;
-            margin-bottom: 8px;
-            color: var(--text-primary);
+        .empty-state-visual i {
+            font-size: 48px;
+            background: linear-gradient(135deg, var(--primary) 0%, var(--accent) 100%);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .empty-state h2 {
+            font-family: 'Space Grotesk', sans-serif;
+            font-size: 28px;
+            font-weight: 700;
+            color: white;
+            margin-bottom: 12px;
         }
 
         .empty-state p {
-            font-size: 14px;
-            max-width: 300px;
-            line-height: 1.6;
+            font-size: 15px;
+            color: var(--text-muted);
+            max-width: 400px;
+            line-height: 1.7;
         }
 
-        /* ===== LOADING ===== */
-        .loading {
+        .empty-state .features {
             display: flex;
-            gap: 6px;
-            align-items: center;
+            gap: 24px;
+            margin-top: 36px;
         }
 
-        .loading span {
-            width: 8px;
-            height: 8px;
-            background: var(--primary);
-            border-radius: 50%;
-            animation: pulse 1.4s infinite;
+        .feature-card {
+            padding: 20px 24px;
+            background: var(--bg-glass);
+            border: 1px solid var(--border-glass);
+            border-radius: 16px;
+            text-align: center;
+            transition: all 0.3s ease;
         }
 
-        .loading span:nth-child(2) {
-            animation-delay: 0.2s;
+        .feature-card:hover {
+            transform: translateY(-4px);
+            border-color: var(--primary);
+            box-shadow: 0 10px 30px rgba(139, 92, 246, 0.2);
         }
 
-        .loading span:nth-child(3) {
-            animation-delay: 0.4s;
+        .feature-card i {
+            font-size: 24px;
+            margin-bottom: 10px;
+            display: block;
         }
 
-        @keyframes pulse {
-            0%, 80%, 100% {
-                transform: scaleY(0.6);
-                opacity: 0.4;
-            }
-            40% {
-                transform: scaleY(1);
-                opacity: 1;
-            }
+        .feature-card:nth-child(1) i { color: var(--primary); }
+        .feature-card:nth-child(2) i { color: var(--secondary); }
+        .feature-card:nth-child(3) i { color: var(--accent); }
+
+        .feature-card span {
+            font-size: 13px;
+            color: var(--text-muted);
+            font-weight: 500;
         }
 
-        /* ===== CHAT INPUT SECTION ===== */
+        /* ===== CHAT INPUT ===== */
         .chat-input-section {
-            padding: 20px 24px 24px;
-            background: white;
-            border-top: 1px solid var(--border);
-            display: flex;
-            gap: 12px;
+            padding: 24px 28px 28px;
+            background: var(--bg-glass);
+            border-top: 1px solid var(--border-glass);
         }
 
-        .input-group {
-            flex: 1;
+        .input-wrapper {
             display: flex;
-            gap: 12px;
+            gap: 14px;
+            align-items: flex-end;
+        }
+
+        .input-container {
+            flex: 1;
+            position: relative;
         }
 
         .chat-input {
-            flex: 1;
-            padding: 12px 16px;
-            border: 1.5px solid var(--border);
-            border-radius: 10px;
-            font-size: 14px;
-            font-family: inherit;
-            transition: all 0.2s ease;
-            background: white;
-            color: var(--text-primary);
+            width: 100%;
+            padding: 16px 20px;
+            padding-right: 50px;
+            background: rgba(0, 0, 0, 0.3);
+            border: 2px solid var(--border-glass);
+            border-radius: 16px;
+            font-size: 15px;
+            font-family: 'Inter', sans-serif;
+            color: white;
+            transition: all 0.3s ease;
             resize: none;
-            max-height: 100px;
+            max-height: 120px;
         }
 
         .chat-input::placeholder {
-            color: var(--text-secondary);
+            color: var(--text-muted);
         }
 
         .chat-input:hover {
-            border-color: #d1d5db;
+            border-color: rgba(139, 92, 246, 0.3);
         }
 
         .chat-input:focus {
             outline: none;
             border-color: var(--primary);
-            box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.1);
-            background: white;
+            box-shadow: 0 0 0 4px rgba(139, 92, 246, 0.15), 0 0 30px rgba(139, 92, 246, 0.1);
+            background: rgba(0, 0, 0, 0.4);
         }
 
         .send-btn {
-            padding: 12px 24px;
-            background: var(--primary);
-            color: white;
+            width: 56px;
+            height: 56px;
+            background: linear-gradient(135deg, var(--primary) 0%, var(--primary-dark) 100%);
             border: none;
-            border-radius: 10px;
+            border-radius: 16px;
             cursor: pointer;
-            font-size: 14px;
-            font-weight: 600;
-            transition: all 0.2s ease;
-            white-space: nowrap;
             display: flex;
             align-items: center;
-            gap: 8px;
-            min-width: 100px;
             justify-content: center;
+            font-size: 18px;
+            color: white;
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+            box-shadow: 0 4px 20px rgba(139, 92, 246, 0.4);
         }
 
         .send-btn:hover:not(:disabled) {
-            background: var(--primary-dark);
-            transform: translateY(-2px);
-            box-shadow: 0 4px 12px rgba(99, 102, 241, 0.3);
+            transform: translateY(-3px) scale(1.05);
+            box-shadow: 0 8px 30px rgba(139, 92, 246, 0.5);
         }
 
         .send-btn:active:not(:disabled) {
-            transform: translateY(0);
+            transform: translateY(0) scale(0.98);
         }
 
         .send-btn:disabled {
-            background: #d1d5db;
+            background: rgba(100, 100, 100, 0.3);
+            box-shadow: none;
             cursor: not-allowed;
-            opacity: 0.6;
+        }
+
+        /* Quick actions */
+        .quick-actions {
+            display: flex;
+            gap: 10px;
+            margin-top: 14px;
+            flex-wrap: wrap;
+        }
+
+        .quick-action {
+            padding: 8px 14px;
+            background: rgba(139, 92, 246, 0.1);
+            border: 1px solid rgba(139, 92, 246, 0.2);
+            border-radius: 20px;
+            font-size: 12px;
+            color: var(--primary);
+            cursor: pointer;
+            transition: all 0.2s ease;
+            font-family: 'Inter', sans-serif;
+        }
+
+        .quick-action:hover {
+            background: rgba(139, 92, 246, 0.2);
+            transform: translateY(-2px);
         }
 
         /* ===== RESPONSIVE ===== */
         @media (max-width: 1024px) {
             .message-container {
-                max-width: 75%;
+                max-width: 80%;
+            }
+            
+            .empty-state .features {
+                flex-direction: column;
+                gap: 12px;
             }
         }
 
         @media (max-width: 768px) {
+            body {
+                padding: 0;
+            }
+
             .container {
                 flex-direction: column;
-                height: auto;
-                min-height: 100vh;
+                height: 100vh;
+                border-radius: 0;
             }
 
             .sidebar {
                 width: 100%;
-                max-height: 180px;
+                max-height: 200px;
                 border-right: none;
-                border-bottom: 1px solid var(--border);
+                border-bottom: 1px solid var(--border-glass);
             }
 
-            .sidebar-header {
-                padding: 16px 20px 8px;
+            .logo-section {
+                padding: 16px 20px;
             }
 
-            .upload-section {
-                padding: 12px 20px;
-            }
-
-            .workbooks-section {
-                padding: 12px 20px;
-            }
-
-            .message-container {
-                max-width: 85%;
+            .files-section {
+                padding: 12px 16px;
             }
 
             .chat-header {
                 flex-direction: column;
                 gap: 12px;
-                align-items: flex-start;
+                padding: 16px;
             }
 
-            .header-right {
+            .header-actions {
                 width: 100%;
+                justify-content: space-between;
             }
 
-            .chat-input-section {
-                flex-direction: column;
-            }
-
-            .input-group {
-                flex-direction: column;
-            }
-
-            .send-btn {
-                width: 100%;
-            }
-        }
-
-        @media (max-width: 480px) {
             .message-container {
                 max-width: 90%;
             }
 
             .chat-messages {
                 padding: 16px;
-                gap: 12px;
-            }
-
-            .chat-header {
-                padding: 16px;
             }
 
             .chat-input-section {
                 padding: 16px;
+            }
+
+            .quick-actions {
+                display: none;
             }
         }
     </style>
@@ -620,39 +833,61 @@
     <div class="container">
         <!-- ===== SIDEBAR ===== -->
         <div class="sidebar">
-            <div class="sidebar-header">
-                <h2><i class="fas fa-file-excel"></i> Data Files</h2>
+            <div class="logo-section">
+                <div class="logo">
+                    <div class="logo-icon">
+                        <i class="fas fa-brain"></i>
+                    </div>
+                    <div class="logo-text">
+                        <h1>DataMind</h1>
+                        <span>AI Intelligence</span>
+                    </div>
+                </div>
             </div>
             
-            <div class="workbooks-section">
-                <h3><i class="fas fa-database"></i> Available Files</h3>
-                <ul id="workbooksList" class="workbooks-list"></ul>
-                <div id="emptyWorkbooks" class="empty-workbooks" style="display: none;">
-                    No files in data folder
+            <div class="files-section">
+                <div class="section-title">
+                    <i class="fas fa-database"></i>
+                    Data Sources
                 </div>
-                <p class="data-folder-note" style="font-size: 0.75rem; color: #7f8c9a; margin-top: 1rem;"><i class="fas fa-folder-open"></i> Files loaded from datasets folder</p>
+                <ul id="workbooksList" class="files-list"></ul>
+                <div id="emptyWorkbooks" class="empty-state-sidebar" style="display: none;">
+                    <i class="fas fa-folder-open"></i>
+                    <p>No files found</p>
+                </div>
+            </div>
+
+            <div class="sidebar-footer">
+                <div class="folder-path">
+                    <i class="fas fa-folder"></i>
+                    <span>Loading from /datasets folder</span>
+                </div>
             </div>
         </div>
 
-        <!-- ===== MAIN CHAT AREA ===== -->
+        <!-- ===== MAIN CONTENT ===== -->
         <div class="main-content">
             <div class="chat-header">
                 <div class="header-left">
-                    <div>
-                        <h1>DataMind</h1>
-                        <div class="workbook-badge" id="currentWorkbookBadge" style="display: none;">
-                            <i class="fas fa-database"></i> <span id="currentWorkbook"></span>
-                        </div>
+                    <div id="activeFileBadge" class="active-file-badge" style="display: none;">
+                        <div class="dot"></div>
+                        <span id="activeFileName">No file selected</span>
                     </div>
                 </div>
 
-                <div class="header-right">
-                    <div class="header-controls">
-                        <button id="toggleMode" class="toggle-mode active" title="Toggle between AI and Local search">
-                            <i class="fas fa-robot"></i> AI Mode
+                <div class="header-actions">
+                    <button id="newChatBtn" class="header-btn new-chat">
+                        <i class="fas fa-plus"></i> New Chat
+                    </button>
+                    <button id="clearChatBtn" class="header-btn clear">
+                        <i class="fas fa-eraser"></i> Clear
+                    </button>
+                    <div class="mode-toggle">
+                        <button id="aiModeBtn" class="mode-btn active">
+                            <i class="fas fa-robot"></i> AI
                         </button>
-                        <button id="toggleMode2" class="toggle-mode" title="Local search mode">
-                            <i class="fas fa-search"></i> Local
+                        <button id="localModeBtn" class="mode-btn">
+                            <i class="fas fa-bolt"></i> Local
                         </button>
                     </div>
                 </div>
@@ -660,24 +895,47 @@
 
             <div id="chatMessages" class="chat-messages">
                 <div class="empty-state">
-                    <div class="empty-state-icon">💡</div>
-                    <h3>Welcome to DataMind</h3>
-                    <p>Select a file to start querying your data with AI-powered insights</p>
+                    <div class="empty-state-visual">
+                        <i class="fas fa-comments"></i>
+                    </div>
+                    <h2>Welcome to DataMind</h2>
+                    <p>Select a data file from the sidebar to start analyzing your data with AI-powered intelligence</p>
+                    <div class="features">
+                        <div class="feature-card">
+                            <i class="fas fa-search"></i>
+                            <span>Semantic Search</span>
+                        </div>
+                        <div class="feature-card">
+                            <i class="fas fa-chart-line"></i>
+                            <span>Data Analytics</span>
+                        </div>
+                        <div class="feature-card">
+                            <i class="fas fa-magic"></i>
+                            <span>AI Insights</span>
+                        </div>
+                    </div>
                 </div>
             </div>
 
             <div class="chat-input-section">
-                <div class="input-group">
-                    <input 
-                        type="text" 
-                        id="chatInput" 
-                        class="chat-input" 
-                        placeholder="Ask a question about your data..."
-                        disabled
-                    />
+                <div class="input-wrapper">
+                    <div class="input-container">
+                        <input 
+                            type="text" 
+                            id="chatInput" 
+                            class="chat-input" 
+                            placeholder="Ask anything about your data..."
+                            disabled
+                        />
+                    </div>
                     <button id="sendBtn" class="send-btn" disabled>
-                        <i class="fas fa-paper-plane"></i> Send
+                        <i class="fas fa-paper-plane"></i>
                     </button>
+                </div>
+                <div class="quick-actions" id="quickActions" style="display: none;">
+                    <button class="quick-action" data-query="What columns are available?">📊 Show columns</button>
+                    <button class="quick-action" data-query="Give me a summary of this data">📈 Data summary</button>
+                    <button class="quick-action" data-query="How many rows are there?">🔢 Row count</button>
                 </div>
             </div>
         </div>
@@ -694,15 +952,18 @@
         const chatMessages = document.getElementById('chatMessages');
         const chatInput = document.getElementById('chatInput');
         const sendBtn = document.getElementById('sendBtn');
-        const currentWorkbookEl = document.getElementById('currentWorkbook');
-        const currentWorkbookBadge = document.getElementById('currentWorkbookBadge');
-        const toggleMode = document.getElementById('toggleMode');
-        const toggleMode2 = document.getElementById('toggleMode2');
+        const activeFileBadge = document.getElementById('activeFileBadge');
+        const activeFileName = document.getElementById('activeFileName');
+        const aiModeBtn = document.getElementById('aiModeBtn');
+        const localModeBtn = document.getElementById('localModeBtn');
+        const newChatBtn = document.getElementById('newChatBtn');
+        const clearChatBtn = document.getElementById('clearChatBtn');
+        const quickActions = document.getElementById('quickActions');
 
-        // Load workbooks on startup
+        // Initialize
         loadWorkbooks();
 
-        // Chat functionality
+        // Event Listeners
         sendBtn.addEventListener('click', sendMessage);
         chatInput.addEventListener('keypress', (e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
@@ -711,24 +972,60 @@
             }
         });
 
-        // Toggle AI/Local mode
-        toggleMode.addEventListener('click', () => {
+        // Mode toggle
+        aiModeBtn.addEventListener('click', () => {
             useAIMode = true;
             updateModeButtons();
-            chatMessages.innerHTML = '';
-            addMessage('bot', `<i class="fas fa-robot"></i> AI Mode activated. I'll use advanced retrieval to answer your questions!`);
+            showNotification('🤖 AI Mode activated - Using semantic search + LLM');
         });
 
-        toggleMode2.addEventListener('click', () => {
+        localModeBtn.addEventListener('click', () => {
             useAIMode = false;
             updateModeButtons();
+            showNotification('⚡ Local Mode activated - Direct data lookup');
+        });
+
+        // New Chat
+        newChatBtn.addEventListener('click', async () => {
+            if (!currentWorkbook) {
+                showNotification('Please select a file first', 'warning');
+                return;
+            }
+            
             chatMessages.innerHTML = '';
-            addMessage('bot', `<i class="fas fa-search"></i> Local Mode activated. Using direct data search.`);
+            
+            try {
+                await fetch(`${API_BASE}/api/workbooks/${currentWorkbook}/history`, {
+                    method: 'DELETE'
+                });
+            } catch (e) {}
+            
+            addMessage('bot', `✨ Fresh conversation started! Ask me anything about <strong>${currentWorkbook}</strong>`, null, true);
+            chatInput.focus();
+        });
+
+        // Clear Chat
+        clearChatBtn.addEventListener('click', () => {
+            chatMessages.innerHTML = '';
+            if (currentWorkbook) {
+                addMessage('bot', '🧹 Chat cleared. Conversation history preserved on server.');
+            } else {
+                showEmptyState();
+            }
+        });
+
+        // Quick Actions
+        document.querySelectorAll('.quick-action').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const query = btn.dataset.query;
+                chatInput.value = query;
+                sendMessage();
+            });
         });
 
         function updateModeButtons() {
-            toggleMode.classList.toggle('active', useAIMode);
-            toggleMode2.classList.toggle('active', !useAIMode);
+            aiModeBtn.classList.toggle('active', useAIMode);
+            localModeBtn.classList.toggle('active', !useAIMode);
         }
 
         async function loadWorkbooks() {
@@ -738,7 +1035,7 @@
                 renderWorkbooks(data.workbooks);
             } catch (error) {
                 console.error('Error loading workbooks:', error);
-                addMessage('bot', '❌ Unable to load workbooks. Please check your connection.');
+                showNotification('Failed to load files', 'error');
             }
         }
 
@@ -753,7 +1050,11 @@
             emptyWorkbooks.style.display = 'none';
             workbooks.forEach(wb => {
                 const li = document.createElement('li');
-                li.innerHTML = `<i class="fas fa-file-excel"></i> ${wb}`;
+                li.className = 'file-item';
+                li.innerHTML = `
+                    <div class="file-icon"><i class="fas fa-file-excel"></i></div>
+                    <span class="file-name">${wb}</span>
+                `;
                 li.addEventListener('click', () => selectWorkbook(wb, li));
                 workbooksList.appendChild(li);
             });
@@ -761,50 +1062,44 @@
 
         function selectWorkbook(wb, element) {
             currentWorkbook = wb;
-            document.querySelectorAll('#workbooksList li').forEach(li => {
-                li.classList.remove('active');
-            });
+            document.querySelectorAll('.file-item').forEach(li => li.classList.remove('active'));
             element.classList.add('active');
-            currentWorkbookEl.textContent = wb.replace(/\.(xlsx|xls)$/, '');
-            currentWorkbookBadge.style.display = 'inline-block';
+            
+            activeFileName.textContent = wb.replace(/\.(xlsx|xls)$/, '');
+            activeFileBadge.style.display = 'flex';
+            quickActions.style.display = 'flex';
+            
             chatMessages.innerHTML = '';
             chatInput.disabled = true;
             sendBtn.disabled = true;
             
-            // Show loading message while indexing
-            addMessage('bot', `<i class="fas fa-spinner fa-spin"></i> Loading and analyzing <strong>${wb}</strong>... This may take a moment.`);
+            addMessage('bot', `<i class="fas fa-cog fa-spin"></i> Loading <strong>${wb}</strong>... Analyzing data structure.`, null, true);
             
-            // Call the backend to load and index the workbook
-            fetch(`${API_BASE}/api/workbooks/${wb}/select`, {
-                method: 'POST'
-            })
-            .then(res => res.json())
-            .then(data => {
-                chatMessages.innerHTML = '';  // Clear loading message
-                chatInput.disabled = false;
-                sendBtn.disabled = false;
-                addMessage('bot', `<i class="fas fa-check-circle"></i> <strong>${wb}</strong> is ready! It has been fully analyzed. Ask me anything about this file!`);
-            })
-            .catch(error => {
-                console.error('Workbook selection error:', error);
-                chatMessages.innerHTML = '';
-                chatInput.disabled = false;
-                sendBtn.disabled = false;
-                addMessage('bot', `<i class="fas fa-exclamation-circle"></i> Ready to query <strong>${wb}</strong>`);
-            });
+            fetch(`${API_BASE}/api/workbooks/${wb}/select`, { method: 'POST' })
+                .then(res => res.json())
+                .then(data => {
+                    chatMessages.innerHTML = '';
+                    chatInput.disabled = false;
+                    sendBtn.disabled = false;
+                    addMessage('bot', `🎉 <strong>${wb}</strong> is ready! I've analyzed the data and built a semantic index. Ask me anything!`, null, true);
+                    chatInput.focus();
+                })
+                .catch(error => {
+                    chatMessages.innerHTML = '';
+                    chatInput.disabled = false;
+                    sendBtn.disabled = false;
+                    addMessage('bot', `✅ Ready to query <strong>${wb}</strong>`, null, true);
+                });
         }
 
         async function sendMessage() {
             const message = chatInput.value.trim();
             if (!message || !currentWorkbook) return;
 
-            // Add user message
             addMessage('user', message);
             chatInput.value = '';
 
-            // Show loading
-            const loadingEl = addMessage('bot', '');
-            loadingEl.innerHTML = '<div class="loading"><span></span><span></span><span></span></div>';
+            const loadingEl = showLoading();
 
             try {
                 const endpoint = useAIMode ? '/chat' : '/chat/local';
@@ -818,42 +1113,100 @@
                 });
 
                 const data = await res.json();
+                loadingEl.remove();
                 
-                // Remove loading message
-                loadingEl.parentElement.remove();
-
-                // Add bot response
-                const botMsg = addMessage('bot', data.response);
-                const sourceEl = document.createElement('div');
-                sourceEl.className = 'message-source';
-                sourceEl.innerHTML = `<i class="fas fa-info-circle"></i> ${data.source}`;
-                botMsg.parentElement.appendChild(sourceEl);
-
-                // Scroll to bottom
-                chatMessages.scrollTop = chatMessages.scrollHeight;
+                addMessage('bot', data.response, data.source);
             } catch (error) {
-                loadingEl.parentElement.remove();
+                loadingEl.remove();
                 addMessage('bot', `❌ Error: ${error.message}`);
             }
         }
 
-        function addMessage(sender, text) {
-            const msgWrapper = document.createElement('div');
-            msgWrapper.className = `message-wrapper ${sender}`;
+        function addMessage(sender, text, source = null, allowHtml = false) {
+            const wrapper = document.createElement('div');
+            wrapper.className = `message-wrapper ${sender}`;
 
-            const msgContainer = document.createElement('div');
-            msgContainer.className = 'message-container';
+            const container = document.createElement('div');
+            container.className = 'message-container';
 
-            const contentDiv = document.createElement('div');
-            contentDiv.className = 'message-content';
-            contentDiv.innerHTML = text;
+            const bubble = document.createElement('div');
+            bubble.className = 'message-bubble';
+            if (allowHtml) {
+                bubble.innerHTML = text;
+            } else {
+                bubble.textContent = text;
+            }
 
-            msgContainer.appendChild(contentDiv);
-            msgWrapper.appendChild(msgContainer);
-            chatMessages.appendChild(msgWrapper);
+            container.appendChild(bubble);
 
+            if (source && sender === 'bot') {
+                const sourceEl = document.createElement('div');
+                sourceEl.className = 'message-source';
+                sourceEl.innerHTML = `<i class="fas fa-info-circle"></i> ${source}`;
+                container.appendChild(sourceEl);
+            }
+
+            wrapper.appendChild(container);
+            chatMessages.appendChild(wrapper);
             chatMessages.scrollTop = chatMessages.scrollHeight;
-            return contentDiv;
+            
+            return bubble;
+        }
+
+        function showLoading() {
+            const wrapper = document.createElement('div');
+            wrapper.className = 'message-wrapper bot';
+            wrapper.innerHTML = `
+                <div class="message-container">
+                    <div class="message-bubble">
+                        <div class="typing-indicator">
+                            <span></span><span></span><span></span>
+                        </div>
+                    </div>
+                </div>
+            `;
+            chatMessages.appendChild(wrapper);
+            chatMessages.scrollTop = chatMessages.scrollHeight;
+            return wrapper;
+        }
+
+        function showEmptyState() {
+            chatMessages.innerHTML = `
+                <div class="empty-state">
+                    <div class="empty-state-visual">
+                        <i class="fas fa-comments"></i>
+                    </div>
+                    <h2>Welcome to DataMind</h2>
+                    <p>Select a data file from the sidebar to start analyzing your data with AI-powered intelligence</p>
+                    <div class="features">
+                        <div class="feature-card">
+                            <i class="fas fa-search"></i>
+                            <span>Semantic Search</span>
+                        </div>
+                        <div class="feature-card">
+                            <i class="fas fa-chart-line"></i>
+                            <span>Data Analytics</span>
+                        </div>
+                        <div class="feature-card">
+                            <i class="fas fa-magic"></i>
+                            <span>AI Insights</span>
+                        </div>
+                    </div>
+                </div>
+            `;
+        }
+
+        function showNotification(message, type = 'info') {
+            console.log(`[${type.toUpperCase()}] ${message}`);
+            
+            if (currentWorkbook) {
+                const tempMsg = addMessage('bot', `<i class="fas fa-${type === 'error' ? 'exclamation-circle' : type === 'warning' ? 'exclamation-triangle' : 'info-circle'}"></i> ${message}`, null, true);
+                setTimeout(() => {
+                    if (tempMsg.parentElement && tempMsg.parentElement.parentElement) {
+                        tempMsg.parentElement.parentElement.style.opacity = '0.5';
+                    }
+                }, 3000);
+            }
         }
     </script>
 </body>
