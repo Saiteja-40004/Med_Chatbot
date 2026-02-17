@@ -9,14 +9,19 @@ import pandas as pd
 import re
 import hashlib
 import os
-from datetime import datetime
-from fastapi import FastAPI
+import io
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, UploadFile, File
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Tuple
 from dotenv import load_dotenv
+from sqlalchemy import select, delete
+
+from db import SessionLocal, engine, Base
+from models import ChatMessage, WorkbookFile
 
 # Import RAG modules
 from vector_store import VectorStore, get_vector_store
@@ -28,7 +33,14 @@ load_dotenv()
 # APP SETUP
 # ═══════════════════════════════════════════════════════════════════════════════
 
-app = FastAPI(title="DataMind", version="3.1.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield
+
+
+app = FastAPI(title="DataMind", version="3.1.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -40,9 +52,6 @@ app.add_middleware(
 # ═══════════════════════════════════════════════════════════════════════════════
 # CONFIGURATION
 # ═══════════════════════════════════════════════════════════════════════════════
-
-DATA_DIR = Path("../datasets") if Path("../datasets").exists() else Path("datasets")
-DATA_DIR.mkdir(exist_ok=True)
 
 # Use small model that fits in limited RAM (6GB available)
 # Options: llama3.2:1b (1.3GB), qwen2.5:1.5b (1.5GB), phi3:mini (2.3GB)
@@ -57,7 +66,6 @@ GRAPH_MIN_SCORE = float(os.getenv("GRAPH_MIN_SCORE", "0.65"))
 # ═══════════════════════════════════════════════════════════════════════════════
 
 workbooks: Dict[str, Dict[str, pd.DataFrame]] = {}
-history: Dict[str, List[Dict[str, str]]] = {}
 cache: Dict[str, str] = {}
 
 # Batch storage: batch_id -> {doc_name -> {sheet_name -> DataFrame}}
@@ -99,19 +107,39 @@ class ChatResponse(BaseModel):
 # UTILITY FUNCTIONS
 # ═══════════════════════════════════════════════════════════════════════════════
 
-def get_path(name: str) -> Path:
-    """Get workbook file path."""
-    safe = Path(name).name
-    if not safe.lower().endswith(('.xls', '.xlsx')):
-        safe += '.xlsx'
-    return DATA_DIR / safe
+def normalize_workbook_name(name: str) -> str:
+    """Normalize workbook identifier to a safe file-like name."""
+    return Path(str(name or "").strip()).name
 
 
-def load_workbook(path: Path) -> Dict[str, pd.DataFrame]:
-    """Load all sheets from Excel file."""
-    engine = "xlrd" if path.suffix.lower() == ".xls" else "openpyxl"
-    xls = pd.ExcelFile(path, engine=engine)
-    return {sheet: pd.read_excel(path, sheet_name=sheet, engine=engine) for sheet in xls.sheet_names}
+def is_excel_file_name(name: str) -> bool:
+    return Path(name).suffix.lower() in {".xlsx", ".xls"}
+
+
+def load_workbook_bytes(file_name: str, file_data: bytes) -> Dict[str, pd.DataFrame]:
+    """Load all sheets from an Excel binary payload."""
+    suffix = Path(file_name).suffix.lower()
+    if suffix not in {".xlsx", ".xls"}:
+        raise ValueError("Only .xlsx and .xls files are supported")
+
+    engine = "xlrd" if suffix == ".xls" else "openpyxl"
+    stream = io.BytesIO(file_data)
+    xls = pd.ExcelFile(stream, engine=engine)
+    return {sheet: pd.read_excel(xls, sheet_name=sheet, engine=engine) for sheet in xls.sheet_names}
+
+
+async def get_workbook_record(workbook: str) -> Optional[WorkbookFile]:
+    """Fetch workbook binary payload from database by name."""
+    wb_name = normalize_workbook_name(workbook)
+    async with SessionLocal() as session:
+        return await session.scalar(select(WorkbookFile).where(WorkbookFile.name == wb_name))
+
+
+async def list_workbook_names_db() -> List[str]:
+    """List all workbook names stored in database."""
+    async with SessionLocal() as session:
+        result = await session.execute(select(WorkbookFile.name).order_by(WorkbookFile.name.asc()))
+        return list(result.scalars().all())
 
 
 def clean(text: str) -> str:
@@ -865,15 +893,39 @@ def classify_query(message: str, sheets: Dict[str, pd.DataFrame]) -> str:
     return "data"
 
 
-def trim_history(workbook: str) -> None:
-    """Keep bounded conversation history per workbook."""
-    if workbook not in history:
-        history[workbook] = []
-    if len(history[workbook]) > MAX_HISTORY * 2:
-        history[workbook] = history[workbook][-MAX_HISTORY * 2:]
+async def get_recent_history(workbook: str, limit: int = MAX_HISTORY * 2) -> List[Dict[str, str]]:
+    """Fetch recent workbook conversation history from PostgreSQL."""
+    async with SessionLocal() as session:
+        result = await session.execute(
+            select(ChatMessage)
+            .where(ChatMessage.workbook == workbook)
+            .order_by(ChatMessage.id.desc())
+            .limit(limit)
+        )
+        rows = list(reversed(result.scalars().all()))
+        return [{"role": row.role, "content": row.content} for row in rows]
 
 
-def ask_llm_general(question: str, workbook: Optional[str] = None) -> str:
+async def save_turn(workbook: str, user_query: str, assistant_answer: str) -> None:
+    """Store user and assistant turns for follow-up context."""
+    async with SessionLocal() as session:
+        session.add_all(
+            [
+                ChatMessage(workbook=workbook, role="user", content=user_query),
+                ChatMessage(workbook=workbook, role="assistant", content=assistant_answer),
+            ]
+        )
+        await session.commit()
+
+
+async def clear_history_db(workbook: str) -> None:
+    """Clear all chat history for a workbook."""
+    async with SessionLocal() as session:
+        await session.execute(delete(ChatMessage).where(ChatMessage.workbook == workbook))
+        await session.commit()
+
+
+async def ask_llm_general(question: str, workbook: Optional[str] = None) -> str:
     """Call LLM for general conversation and knowledge questions."""
     try:
         messages = [
@@ -886,8 +938,8 @@ def ask_llm_general(question: str, workbook: Optional[str] = None) -> str:
                 ),
             }
         ]
-        if workbook and workbook in history:
-            messages.extend(history[workbook][-MAX_HISTORY * 2 :])
+        if workbook:
+            messages.extend(await get_recent_history(workbook, MAX_HISTORY * 2))
         messages.append({"role": "user", "content": question})
 
         response = ollama.chat(
@@ -1073,11 +1125,11 @@ Always:
 - If data is missing, note it and focus on what's available."""
 
 
-def ask_llm(context: str, question: str, workbook: str) -> str:
+async def ask_llm(context: str, question: str, workbook: str) -> str:
     """Call LLM for data questions with retrieved context and conversation memory."""
     try:
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-        messages.extend(history.get(workbook, [])[-MAX_HISTORY * 2 :])
+        messages.extend(await get_recent_history(workbook, MAX_HISTORY * 2))
         messages.append({"role": "user", "content": f"WORKBOOK DATA CONTEXT:\n{context}\n\nQuestion: {question}"})
 
         response = ollama.chat(
@@ -1093,20 +1145,20 @@ def ask_llm(context: str, question: str, workbook: str) -> str:
         return f"Error: {e}"
 
 
-def index_workbook(workbook: str, sheets: Dict[str, pd.DataFrame]) -> Dict[str, str]:
+def index_workbook(workbook: str, sheets: Dict[str, pd.DataFrame], force_rebuild: bool = False) -> Dict[str, str]:
     """Build all retrieval artifacts for a workbook."""
     status = {"vector": "not available", "graph": "not available"}
 
     if vector_store:
         try:
-            result = vector_store.build_index(workbook, sheets)
+            result = vector_store.build_index(workbook, sheets, force_rebuild=force_rebuild)
             status["vector"] = f"indexed ({result.get('chunks', 0)} chunks)"
         except Exception as e:
             status["vector"] = f"error: {e}"
 
     if graph_rag:
         try:
-            graph_rag.build_graph(workbook, sheets)
+            graph_rag.build_graph(workbook, sheets, force_rebuild=force_rebuild)
             stats = graph_rag.get_graph_stats(workbook)
             status["graph"] = f"built ({stats.get('nodes', 0)} nodes)"
         except Exception as e:
@@ -1115,27 +1167,32 @@ def index_workbook(workbook: str, sheets: Dict[str, pd.DataFrame]) -> Dict[str, 
     return status
 
 
-def ensure_workbook_loaded(workbook: str) -> Tuple[Optional[Dict[str, pd.DataFrame]], Optional[JSONResponse]]:
-    """Load workbook into memory when needed."""
-    path = get_path(workbook)
-    if not path.exists():
+async def ensure_workbook_loaded(workbook: str) -> Tuple[Optional[Dict[str, pd.DataFrame]], Optional[JSONResponse]]:
+    """Load workbook into memory from database when needed."""
+    wb_name = normalize_workbook_name(workbook)
+    if not wb_name:
+        return None, JSONResponse({"error": "Workbook not provided"}, status_code=400)
+
+    if wb_name in workbooks:
+        return workbooks[wb_name], None
+
+    record = await get_workbook_record(wb_name)
+    if not record:
         return None, JSONResponse({"error": "Workbook not found"}, status_code=404)
 
-    if workbook not in workbooks:
-        sheets = load_workbook(path)
-        workbooks[workbook] = sheets
-        history.setdefault(workbook, [])
-        index_workbook(workbook, sheets)
+    try:
+        sheets = load_workbook_bytes(wb_name, record.file_data)
+    except Exception as e:
+        return None, JSONResponse({"error": f"Failed to parse workbook: {e}"}, status_code=400)
 
-    return workbooks[workbook], None
+    workbooks[wb_name] = sheets
+    index_workbook(wb_name, sheets)
+    return workbooks[wb_name], None
 
 
-def remember_turn(workbook: str, user_query: str, assistant_answer: str) -> None:
+async def remember_turn(workbook: str, user_query: str, assistant_answer: str) -> None:
     """Persist dialogue turn for context in follow-up questions."""
-    history.setdefault(workbook, [])
-    history[workbook].append({"role": "user", "content": user_query})
-    history[workbook].append({"role": "assistant", "content": assistant_answer})
-    trim_history(workbook)
+    await save_turn(workbook, user_query, assistant_answer)
 
 
 # ===============================================================================
@@ -1143,42 +1200,97 @@ def remember_turn(workbook: str, user_query: str, assistant_answer: str) -> None
 # ===============================================================================
 # ═══════════════════════════════════════════════════════════════════════════════
 
+@app.post("/api/workbooks/upload")
+async def upload_workbook(file: UploadFile = File(...)):
+    """Upload an Excel workbook into PostgreSQL and index it for chat."""
+    wb_name = normalize_workbook_name(file.filename or "")
+    if not wb_name:
+        return JSONResponse({"error": "Filename is required"}, status_code=400)
+    if not is_excel_file_name(wb_name):
+        return JSONResponse({"error": "Only .xlsx and .xls files are supported"}, status_code=400)
+
+    file_data = await file.read()
+    if not file_data:
+        return JSONResponse({"error": "Uploaded file is empty"}, status_code=400)
+
+    try:
+        sheets = load_workbook_bytes(wb_name, file_data)
+    except Exception as e:
+        return JSONResponse({"error": f"Invalid Excel file: {e}"}, status_code=400)
+
+    replaced = False
+    async with SessionLocal() as session:
+        existing = await session.scalar(select(WorkbookFile).where(WorkbookFile.name == wb_name))
+        if existing:
+            existing.file_data = file_data
+            existing.content_type = file.content_type
+            replaced = True
+        else:
+            session.add(
+                WorkbookFile(
+                    name=wb_name,
+                    file_data=file_data,
+                    content_type=file.content_type,
+                )
+            )
+        await session.commit()
+
+    workbooks[wb_name] = sheets
+    await clear_history_db(wb_name)
+    cache.clear()
+    status = index_workbook(wb_name, sheets, force_rebuild=True)
+
+    return {
+        "message": "Workbook uploaded and indexed",
+        "workbook": wb_name,
+        "replaced": replaced,
+        "sheets": list(sheets.keys()),
+        "total_rows": sum(len(df) for df in sheets.values()),
+        "vector_index": status["vector"],
+        "graph_index": status["graph"],
+    }
+
+
 @app.get("/api/workbooks")
 async def list_workbooks():
-    """List available workbooks."""
-    files = []
-    for ext in ['*.xlsx', '*.xls']:
-        files.extend(p.name for p in DATA_DIR.glob(ext) if not p.name.startswith('~$'))
-    return {"workbooks": sorted(set(files))}
+    """List workbooks stored in database."""
+    return {"workbooks": await list_workbook_names_db()}
 
 
 @app.get("/api/workbooks/{workbook}/sheets")
 async def get_sheets(workbook: str):
-    """Get sheets in workbook."""
-    path = get_path(workbook)
-    if not path.exists():
+    """Get sheet names for a workbook stored in database."""
+    wb_name = normalize_workbook_name(workbook)
+    if wb_name in workbooks:
+        return {"sheets": list(workbooks[wb_name].keys())}
+
+    record = await get_workbook_record(wb_name)
+    if not record:
         return JSONResponse({"error": "Not found"}, status_code=404)
-    engine = "xlrd" if path.suffix.lower() == ".xls" else "openpyxl"
-    xls = pd.ExcelFile(path, engine=engine)
-    return {"sheets": xls.sheet_names}
+
+    try:
+        sheets = load_workbook_bytes(wb_name, record.file_data)
+    except Exception as e:
+        return JSONResponse({"error": f"Failed to parse workbook: {e}"}, status_code=400)
+
+    return {"sheets": list(sheets.keys())}
 
 
 @app.post("/api/workbooks/{workbook}/select")
 async def select_workbook(workbook: str):
-    """Load workbook into memory and build indexes."""
-    path = get_path(workbook)
-    if not path.exists():
-        return JSONResponse({"error": "Not found"}, status_code=404)
-    
-    sheets = load_workbook(path)
-    workbooks[workbook] = sheets
-    history[workbook] = []
+    """Load workbook from database into memory and build indexes."""
+    wb_name = normalize_workbook_name(workbook)
+    sheets, error = await ensure_workbook_loaded(wb_name)
+    if error:
+        return error
+
+    await clear_history_db(wb_name)
     cache.clear()
-    status = index_workbook(workbook, sheets)
-    
+    status = index_workbook(wb_name, sheets)
+
     return {
         "message": "Loaded and indexed",
-        "workbook": workbook,
+        "workbook": wb_name,
         "sheets": list(sheets.keys()),
         "total_rows": sum(len(df) for df in sheets.values()),
         "vector_index": status["vector"],
@@ -1189,7 +1301,11 @@ async def select_workbook(workbook: str):
 @app.post("/chat")
 async def chat(request: ChatRequest):
     """Main chat endpoint with deterministic + RAG + general routing."""
-    sheets, error = ensure_workbook_loaded(request.workbook)
+    workbook_name = normalize_workbook_name(request.workbook)
+    if not workbook_name:
+        return JSONResponse({"error": "Workbook not provided"}, status_code=400)
+
+    sheets, error = await ensure_workbook_loaded(workbook_name)
     if error:
         return error
 
@@ -1199,25 +1315,25 @@ async def chat(request: ChatRequest):
 
     mode = classify_query(query, sheets)
     signature = workbook_signature(sheets)
-    key = cache_key(request.workbook, query, mode, signature)
+    key = cache_key(workbook_name, query, mode, signature)
     if key in cache:
         return {"response": cache[key], "source": "Cached"}
 
     if mode == "general":
-        answer = ask_llm_general(query, workbook=request.workbook)
+        answer = await ask_llm_general(query, workbook=workbook_name)
         set_cache(key, answer)
-        remember_turn(request.workbook, query, answer)
+        await remember_turn(workbook_name, query, answer)
         return {"response": answer, "source": f"AI ({OLLAMA_MODEL}) - General"}
 
     # Deterministic data path first
     deterministic_answer, deterministic_method = deterministic_data_answer(sheets, query)
     if deterministic_answer:
         set_cache(key, deterministic_answer)
-        remember_turn(request.workbook, query, deterministic_answer)
+        await remember_turn(workbook_name, query, deterministic_answer)
         return {"response": deterministic_answer, "source": deterministic_method}
 
     # Build RAG context and ask LLM
-    context, methods = build_context(sheets, query, request.workbook)
+    context, methods = build_context(sheets, query, workbook_name)
     if methods == "SchemaOnly":
         clarification = (
             f"I could not find a high-confidence match for '{query}' in the selected workbook. "
@@ -1225,10 +1341,10 @@ async def chat(request: ChatRequest):
             "or 'What is <target column> for <key column> = <value>?'."
         )
         set_cache(key, clarification)
-        remember_turn(request.workbook, query, clarification)
+        await remember_turn(workbook_name, query, clarification)
         return {"response": clarification, "source": "SchemaOnlyFallback"}
 
-    answer = ask_llm(context, query, request.workbook)
+    answer = await ask_llm(context, query, workbook_name)
 
     # Fallback to general answer only when user likely asked knowledge question
     answer_lower = answer.lower() if answer else ""
@@ -1251,19 +1367,23 @@ async def chat(request: ChatRequest):
         )
         methods = "LowConfidenceFallback"
     if low_confidence and not is_data_query:
-        answer = ask_llm_general(query, workbook=request.workbook)
+        answer = await ask_llm_general(query, workbook=workbook_name)
         methods = "GeneralFallback"
 
     answer = polish_answer(answer, query)
     set_cache(key, answer)
-    remember_turn(request.workbook, query, answer)
+    await remember_turn(workbook_name, query, answer)
     return {"response": answer, "source": f"AI ({OLLAMA_MODEL}) + {methods}"}
 
 
 @app.post("/chat/local")
 async def chat_local(request: ChatRequest):
     """Local mode: deterministic data answering and lightweight retrieval."""
-    sheets, error = ensure_workbook_loaded(request.workbook)
+    workbook_name = normalize_workbook_name(request.workbook)
+    if not workbook_name:
+        return JSONResponse({"error": "Workbook not provided"}, status_code=400)
+
+    sheets, error = await ensure_workbook_loaded(workbook_name)
     if error:
         return error
 
@@ -1275,7 +1395,7 @@ async def chat_local(request: ChatRequest):
     if deterministic_answer:
         return {"response": deterministic_answer, "source": f"Local ({deterministic_method})"}
 
-    context, methods = build_context(sheets, query, request.workbook)
+    context, methods = build_context(sheets, query, workbook_name)
     if context:
         lines = [line.strip() for line in context.split('\n') if line.strip() and ":" in line]
         if lines:
@@ -1287,14 +1407,11 @@ async def chat_local(request: ChatRequest):
 @app.get("/api/workbooks/{workbook}/analyze")
 async def analyze_workbook(workbook: str):
     """Analyze workbook structure and relationships."""
-    path = get_path(workbook)
-    if not path.exists():
-        return JSONResponse({"error": "Not found"}, status_code=404)
-    
-    if workbook not in workbooks:
-        workbooks[workbook] = load_workbook(path)
-    
-    sheets = workbooks[workbook]
+    wb_name = normalize_workbook_name(workbook)
+    sheets, error = await ensure_workbook_loaded(wb_name)
+    if error:
+        return error
+
     analysis = {"sheets": {}, "relationships": []}
     
     for name, df in sheets.items():
@@ -1333,9 +1450,10 @@ async def clear_cache():
 @app.delete("/api/workbooks/{workbook}/history")
 async def clear_workbook_history(workbook: str):
     """Clear conversation history for a workbook."""
-    history[workbook] = []
+    wb_name = normalize_workbook_name(workbook)
+    await clear_history_db(wb_name)
     cache.clear()
-    return {"message": "History cleared", "workbook": workbook}
+    return {"message": "History cleared", "workbook": wb_name}
 
 
 @app.get("/api/status")
@@ -1356,7 +1474,8 @@ async def vector_stats(workbook: str):
     """Get vector index stats for a workbook."""
     if not vector_store:
         return {"error": "Vector store not available"}
-    return vector_store.get_stats(workbook)
+    wb_name = normalize_workbook_name(workbook)
+    return vector_store.get_stats(wb_name)
 
 
 @app.get("/api/workbooks/{workbook}/graph/stats")
@@ -1364,7 +1483,8 @@ async def graph_stats(workbook: str):
     """Get graph index stats for a workbook."""
     if not graph_rag:
         return {"error": "Graph RAG not available"}
-    return graph_rag.get_graph_stats(workbook)
+    wb_name = normalize_workbook_name(workbook)
+    return graph_rag.get_graph_stats(wb_name)
 
 
 @app.get("/")
@@ -1387,7 +1507,7 @@ async def static(path: str):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 print(f"✓ DataMind v3.2")
-print(f"  Data folder: {DATA_DIR.absolute()}")
+print("  Workbook source: PostgreSQL")
 print(f"  Model: {OLLAMA_MODEL}")
 print(f"  Vector Store: {'✓' if vector_store else '✗'}")
 print(f"  Graph RAG: {'✓' if graph_rag else '✗'}")

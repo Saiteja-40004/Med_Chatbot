@@ -4,6 +4,7 @@ uvicorn
 pandas
 python-dotenv
 pydantic
+python-multipart
 
 # ===== Excel Support =====
 openpyxl

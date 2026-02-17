@@ -303,6 +303,37 @@
             background: var(--bg-glass);
         }
 
+        .upload-control {
+            margin-bottom: 10px;
+        }
+
+        .upload-btn {
+            width: 100%;
+            padding: 10px 12px;
+            border: 1px solid rgba(139, 92, 246, 0.4);
+            border-radius: 10px;
+            background: rgba(139, 92, 246, 0.15);
+            color: #e9d5ff;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.2s ease;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+        }
+
+        .upload-btn:hover {
+            background: rgba(139, 92, 246, 0.25);
+            border-color: rgba(139, 92, 246, 0.7);
+        }
+
+        .upload-btn:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+
         .folder-path {
             display: flex;
             align-items: center;
@@ -853,14 +884,21 @@
                 <ul id="workbooksList" class="files-list"></ul>
                 <div id="emptyWorkbooks" class="empty-state-sidebar" style="display: none;">
                     <i class="fas fa-folder-open"></i>
-                    <p>No files found</p>
+                    <p>No workbooks uploaded</p>
                 </div>
             </div>
 
             <div class="sidebar-footer">
+                <div class="upload-control">
+                    <input id="uploadWorkbookInput" type="file" accept=".xlsx,.xls" style="display: none;" />
+                    <button id="uploadWorkbookBtn" class="upload-btn">
+                        <i class="fas fa-upload"></i>
+                        Upload Excel
+                    </button>
+                </div>
                 <div class="folder-path">
-                    <i class="fas fa-folder"></i>
-                    <span>Loading from /datasets folder</span>
+                    <i class="fas fa-database"></i>
+                    <span>Source: PostgreSQL workbook store</span>
                 </div>
             </div>
         </div>
@@ -959,6 +997,8 @@
         const newChatBtn = document.getElementById('newChatBtn');
         const clearChatBtn = document.getElementById('clearChatBtn');
         const quickActions = document.getElementById('quickActions');
+        const uploadWorkbookBtn = document.getElementById('uploadWorkbookBtn');
+        const uploadWorkbookInput = document.getElementById('uploadWorkbookInput');
 
         // Initialize
         loadWorkbooks();
@@ -984,6 +1024,12 @@
             updateModeButtons();
             showNotification('⚡ Local Mode activated - Direct data lookup');
         });
+
+        uploadWorkbookBtn.addEventListener('click', () => {
+            uploadWorkbookInput.click();
+        });
+
+        uploadWorkbookInput.addEventListener('change', handleWorkbookUpload);
 
         // New Chat
         newChatBtn.addEventListener('click', async () => {
@@ -1039,6 +1085,50 @@
             }
         }
 
+        async function handleWorkbookUpload(event) {
+            const file = event.target.files && event.target.files[0];
+            if (!file) return;
+
+            if (!/\.(xlsx|xls)$/i.test(file.name)) {
+                showNotification('Please upload an .xlsx or .xls file', 'warning');
+                uploadWorkbookInput.value = '';
+                return;
+            }
+
+            const originalLabel = uploadWorkbookBtn.innerHTML;
+            uploadWorkbookBtn.disabled = true;
+            uploadWorkbookBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Uploading...';
+
+            try {
+                const formData = new FormData();
+                formData.append('file', file);
+
+                const res = await fetch(`${API_BASE}/api/workbooks/upload`, {
+                    method: 'POST',
+                    body: formData
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    throw new Error(data.error || 'Upload failed');
+                }
+
+                await loadWorkbooks();
+                showNotification(`Uploaded ${data.workbook}`, 'info');
+
+                const target = [...document.querySelectorAll('.file-item')]
+                    .find(el => el.dataset.workbook === data.workbook);
+                if (target) {
+                    selectWorkbook(data.workbook, target);
+                }
+            } catch (error) {
+                showNotification(`Upload failed: ${error.message}`, 'error');
+            } finally {
+                uploadWorkbookBtn.disabled = false;
+                uploadWorkbookBtn.innerHTML = originalLabel;
+                uploadWorkbookInput.value = '';
+            }
+        }
+
         function renderWorkbooks(workbooks) {
             workbooksList.innerHTML = '';
             
@@ -1051,6 +1141,7 @@
             workbooks.forEach(wb => {
                 const li = document.createElement('li');
                 li.className = 'file-item';
+                li.dataset.workbook = wb;
                 li.innerHTML = `
                     <div class="file-icon"><i class="fas fa-file-excel"></i></div>
                     <span class="file-name">${wb}</span>
