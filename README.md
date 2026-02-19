@@ -44,14 +44,35 @@ DATABASE_URL=postgresql+asyncpg://postgres:your_password@localhost:5432/med_chat
 OLLAMA_MODEL=llama3.2:1b
 VECTOR_MIN_SCORE=0.55
 GRAPH_MIN_SCORE=0.65
+FILE_SOURCE_TABLE=workbook_files
+EMBEDDING_MODEL_PATH=
+EMBEDDING_LOCAL_ONLY=false
 ```
 
 `DATABASE_URL` is required. App startup fails if it is missing.
 
-### 5. Add Excel files
-Upload `.xlsx` or `.xls` workbooks to PostgreSQL using:
-- Frontend upload button, or
-- `POST /api/workbooks/upload` (multipart form with `file`)
+### Offline embedding model (recommended for restricted networks)
+Download once on a trusted network machine:
+
+```bash
+python -c "from sentence_transformers import SentenceTransformer; m=SentenceTransformer('all-MiniLM-L6-v2'); m.save('models/all-MiniLM-L6-v2')"
+```
+
+Copy that folder to the runtime machine, then set in `.env`:
+
+```env
+EMBEDDING_MODEL_PATH=models/all-MiniLM-L6-v2
+EMBEDDING_LOCAL_ONLY=true
+```
+
+With this setup, the app loads embeddings from local disk and avoids Hugging Face SSL/download calls.
+
+### 5. Add Excel files to DB
+You can use both data styles:
+- File table mode: PostgreSQL table storing Excel binaries (`name` + `file_data` style columns)
+- Relational table mode: normal SQL table rows
+The app auto-detects mode from `table_name` and loads accordingly.
+By default it reads from `FILE_SOURCE_TABLE` at startup (file-table preload).
 
 ### 6. Run the app
 ```bash
@@ -65,24 +86,24 @@ App:
 ## Current API Endpoints
 
 ### Workbook
-- `POST /api/workbooks/upload` - upload/update workbook in database and index it
-- `GET /api/workbooks` - list available workbook files
-- `GET /api/workbooks/{workbook}/sheets` - list sheet names
-- `POST /api/workbooks/{workbook}/select` - load workbook and build vector/graph indexes
-- `GET /api/workbooks/{workbook}/analyze` - sheet/column/relationship analysis
+- `GET /api/workbooks?table_name=<table>` - list file names (file table) or return the table itself (relational mode)
+- `GET /api/workbooks/{workbook}/sheets?table_name=<table>` - list sheet names
+- `POST /api/workbooks/{workbook}/select?table_name=<table>` - load workbook and build vector/graph indexes
+- `GET /api/workbooks/{workbook}/analyze?table_name=<table>` - sheet/column/relationship analysis
 
 ### Chat
 - `POST /chat` - main AI path (deterministic + retrieval + LLM)
 - `POST /chat/local` - local deterministic/retrieval response (no LLM generation path)
+- Both endpoints accept optional JSON field `table_name` and auto-detect file-vs-relational loading.
 
 ### Cache and History
 - `DELETE /api/cache` - clear response cache
-- `DELETE /api/workbooks/{workbook}/history` - clear chat history for workbook (PostgreSQL)
+- `DELETE /api/workbooks/{workbook}/history?table_name=<table>` - clear chat history for workbook (PostgreSQL)
 
 ### Status and Retrieval Stats
 - `GET /api/status` - runtime status
-- `GET /api/workbooks/{workbook}/vector/stats` - vector index stats
-- `GET /api/workbooks/{workbook}/graph/stats` - graph index stats
+- `GET /api/workbooks/{workbook}/vector/stats?table_name=<table>` - vector index stats
+- `GET /api/workbooks/{workbook}/graph/stats?table_name=<table>` - graph index stats
 
 ### Static
 - `GET /` - serve frontend
@@ -90,8 +111,8 @@ App:
 
 ## How it works
 
-1. Workbook binary is stored in PostgreSQL and loaded into memory on demand.
-2. Vector index and graph are built when workbook is selected/loaded.
+1. Source is auto-detected: file-table bytes or relational SQL table rows (`table_name`).
+2. Startup preloads only file-table records from `FILE_SOURCE_TABLE`; relational tables are lazy-loaded on request.
 3. `/chat` classifies query and checks cache.
 4. If needed, it builds context from deterministic logic + vector + graph.
 5. Ollama generates response.
@@ -131,5 +152,5 @@ Set `DATABASE_URL` in `.env` and restart app.
 - Pull model if missing: `ollama pull llama3.2:1b`
 
 ### No workbooks detected
-- Upload a workbook from UI or call `POST /api/workbooks/upload`
-- Ensure file extension is `.xlsx` or `.xls`
+- Ensure table `workbook_files` has rows with valid `.xlsx`/`.xls` names and binary `file_data`
+- Confirm app can connect to PostgreSQL and startup preload has no parse errors

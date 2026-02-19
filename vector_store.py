@@ -49,14 +49,17 @@ class VectorStore:
         self.store_dir = Path(store_dir)
         self.store_dir.mkdir(parents=True, exist_ok=True)
         self.chunk_size = chunk_size
-        self.embedding_model_name = embedding_model
+        local_model_path = os.getenv("EMBEDDING_MODEL_PATH", "").strip()
+        embedding_local_only = os.getenv("EMBEDDING_LOCAL_ONLY", "false").strip().lower() in {"1", "true", "yes", "on"}
+        model_source = local_model_path if local_model_path else embedding_model
+        self.embedding_model_name = model_source
         
         # Load embedding model
         self.embedder = None
         if EMBEDDINGS_AVAILABLE:
             try:
-                print(f"→ Loading embedding model: {embedding_model}")
-                self.embedder = SentenceTransformer(embedding_model)
+                print(f"→ Loading embedding model: {model_source}")
+                self.embedder = SentenceTransformer(model_source, local_files_only=embedding_local_only)
                 self.embedding_dim = self.embedder.get_sentence_embedding_dimension()
                 print(f"✓ Embedder loaded (dim={self.embedding_dim})")
             except Exception as e:
@@ -380,3 +383,4 @@ def get_vector_store() -> VectorStore:
     if _vector_store is None:
         _vector_store = VectorStore()
     return _vector_store
+

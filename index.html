@@ -213,6 +213,40 @@
             gap: 8px;
         }
 
+        .table-source-controls {
+            display: flex;
+            gap: 8px;
+            margin: 0 8px 14px;
+        }
+
+        .table-source-input {
+            flex: 1;
+            min-width: 0;
+            background: var(--bg-glass);
+            border: 1px solid var(--border-glass);
+            color: white;
+            border-radius: 10px;
+            padding: 10px 12px;
+            font-size: 13px;
+            outline: none;
+        }
+
+        .table-source-input:focus {
+            border-color: rgba(139, 92, 246, 0.6);
+            box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.2);
+        }
+
+        .table-source-btn {
+            background: linear-gradient(135deg, var(--primary) 0%, var(--primary-dark) 100%);
+            border: 0;
+            color: white;
+            border-radius: 10px;
+            padding: 10px 12px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
         .file-item {
             padding: 14px 16px;
             background: var(--bg-glass);
@@ -301,37 +335,6 @@
             padding: 16px;
             border-top: 1px solid var(--border-glass);
             background: var(--bg-glass);
-        }
-
-        .upload-control {
-            margin-bottom: 10px;
-        }
-
-        .upload-btn {
-            width: 100%;
-            padding: 10px 12px;
-            border: 1px solid rgba(139, 92, 246, 0.4);
-            border-radius: 10px;
-            background: rgba(139, 92, 246, 0.15);
-            color: #e9d5ff;
-            font-size: 12px;
-            font-weight: 600;
-            cursor: pointer;
-            transition: all 0.2s ease;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            gap: 8px;
-        }
-
-        .upload-btn:hover {
-            background: rgba(139, 92, 246, 0.25);
-            border-color: rgba(139, 92, 246, 0.7);
-        }
-
-        .upload-btn:disabled {
-            opacity: 0.6;
-            cursor: not-allowed;
         }
 
         .folder-path {
@@ -881,6 +884,10 @@
                     <i class="fas fa-database"></i>
                     Data Sources
                 </div>
+                <div class="table-source-controls">
+                    <input id="tableNameInput" class="table-source-input" type="text" placeholder="Table name (optional)">
+                    <button id="applyTableBtn" class="table-source-btn">Apply</button>
+                </div>
                 <ul id="workbooksList" class="files-list"></ul>
                 <div id="emptyWorkbooks" class="empty-state-sidebar" style="display: none;">
                     <i class="fas fa-folder-open"></i>
@@ -889,16 +896,9 @@
             </div>
 
             <div class="sidebar-footer">
-                <div class="upload-control">
-                    <input id="uploadWorkbookInput" type="file" accept=".xlsx,.xls" style="display: none;" />
-                    <button id="uploadWorkbookBtn" class="upload-btn">
-                        <i class="fas fa-upload"></i>
-                        Upload Excel
-                    </button>
-                </div>
                 <div class="folder-path">
                     <i class="fas fa-database"></i>
-                    <span>Source: PostgreSQL workbook store</span>
+                    <span id="sourceLabel">Source: PostgreSQL workbook store</span>
                 </div>
             </div>
         </div>
@@ -981,6 +981,8 @@
 
     <script>
         const API_BASE = 'http://127.0.0.1:8000';
+        const urlParams = new URLSearchParams(window.location.search);
+        let activeTableName = (urlParams.get('table_name') || '').trim();
         let currentWorkbook = null;
         let useAIMode = true;
 
@@ -997,10 +999,13 @@
         const newChatBtn = document.getElementById('newChatBtn');
         const clearChatBtn = document.getElementById('clearChatBtn');
         const quickActions = document.getElementById('quickActions');
-        const uploadWorkbookBtn = document.getElementById('uploadWorkbookBtn');
-        const uploadWorkbookInput = document.getElementById('uploadWorkbookInput');
+        const tableNameInput = document.getElementById('tableNameInput');
+        const applyTableBtn = document.getElementById('applyTableBtn');
+        const sourceLabel = document.getElementById('sourceLabel');
 
         // Initialize
+        tableNameInput.value = activeTableName;
+        updateSourceLabel();
         loadWorkbooks();
 
         // Event Listeners
@@ -1025,12 +1030,6 @@
             showNotification('⚡ Local Mode activated - Direct data lookup');
         });
 
-        uploadWorkbookBtn.addEventListener('click', () => {
-            uploadWorkbookInput.click();
-        });
-
-        uploadWorkbookInput.addEventListener('change', handleWorkbookUpload);
-
         // New Chat
         newChatBtn.addEventListener('click', async () => {
             if (!currentWorkbook) {
@@ -1041,7 +1040,9 @@
             chatMessages.innerHTML = '';
             
             try {
-                await fetch(`${API_BASE}/api/workbooks/${currentWorkbook}/history`, {
+                const historyUrl = new URL(`${API_BASE}/api/workbooks/${encodeURIComponent(currentWorkbook)}/history`);
+                if (activeTableName) historyUrl.searchParams.set('table_name', activeTableName);
+                await fetch(historyUrl.toString(), {
                     method: 'DELETE'
                 });
             } catch (e) {}
@@ -1060,6 +1061,14 @@
             }
         });
 
+        applyTableBtn.addEventListener('click', applyTableSelection);
+        tableNameInput.addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                applyTableSelection();
+            }
+        });
+
         // Quick Actions
         document.querySelectorAll('.quick-action').forEach(btn => {
             btn.addEventListener('click', () => {
@@ -1074,58 +1083,48 @@
             localModeBtn.classList.toggle('active', !useAIMode);
         }
 
-        async function loadWorkbooks() {
-            try {
-                const res = await fetch(`${API_BASE}/api/workbooks`);
-                const data = await res.json();
-                renderWorkbooks(data.workbooks);
-            } catch (error) {
-                console.error('Error loading workbooks:', error);
-                showNotification('Failed to load files', 'error');
-            }
+        function updateSourceLabel() {
+            sourceLabel.textContent = activeTableName
+                ? `Source: ${activeTableName}`
+                : 'Source: PostgreSQL workbook store';
         }
 
-        async function handleWorkbookUpload(event) {
-            const file = event.target.files && event.target.files[0];
-            if (!file) return;
-
-            if (!/\.(xlsx|xls)$/i.test(file.name)) {
-                showNotification('Please upload an .xlsx or .xls file', 'warning');
-                uploadWorkbookInput.value = '';
-                return;
+        function applyTableSelection() {
+            activeTableName = (tableNameInput.value || '').trim();
+            const nextUrl = new URL(window.location.href);
+            if (activeTableName) {
+                nextUrl.searchParams.set('table_name', activeTableName);
+            } else {
+                nextUrl.searchParams.delete('table_name');
             }
+            window.history.replaceState({}, '', nextUrl.toString());
+            updateSourceLabel();
 
-            const originalLabel = uploadWorkbookBtn.innerHTML;
-            uploadWorkbookBtn.disabled = true;
-            uploadWorkbookBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Uploading...';
+            currentWorkbook = null;
+            document.querySelectorAll('.file-item').forEach(li => li.classList.remove('active'));
+            activeFileBadge.style.display = 'none';
+            quickActions.style.display = 'none';
+            chatInput.disabled = true;
+            sendBtn.disabled = true;
+            showEmptyState();
+            loadWorkbooks();
+        }
 
+        async function loadWorkbooks() {
             try {
-                const formData = new FormData();
-                formData.append('file', file);
-
-                const res = await fetch(`${API_BASE}/api/workbooks/upload`, {
-                    method: 'POST',
-                    body: formData
-                });
+                const listUrl = new URL(`${API_BASE}/api/workbooks`);
+                if (activeTableName) listUrl.searchParams.set('table_name', activeTableName);
+                const res = await fetch(listUrl.toString());
                 const data = await res.json();
                 if (!res.ok) {
-                    throw new Error(data.error || 'Upload failed');
+                    throw new Error(data.error || 'Failed to load files');
                 }
-
-                await loadWorkbooks();
-                showNotification(`Uploaded ${data.workbook}`, 'info');
-
-                const target = [...document.querySelectorAll('.file-item')]
-                    .find(el => el.dataset.workbook === data.workbook);
-                if (target) {
-                    selectWorkbook(data.workbook, target);
-                }
+                renderWorkbooks(Array.isArray(data.workbooks) ? data.workbooks : []);
             } catch (error) {
-                showNotification(`Upload failed: ${error.message}`, 'error');
-            } finally {
-                uploadWorkbookBtn.disabled = false;
-                uploadWorkbookBtn.innerHTML = originalLabel;
-                uploadWorkbookInput.value = '';
+                console.error('Error loading workbooks:', error);
+                emptyWorkbooks.style.display = 'block';
+                emptyWorkbooks.innerHTML = `<i class="fas fa-exclamation-circle"></i><p>${error.message}</p>`;
+                showNotification('Failed to load files', 'error');
             }
         }
 
@@ -1166,13 +1165,27 @@
             
             addMessage('bot', `<i class="fas fa-cog fa-spin"></i> Loading <strong>${wb}</strong>... Analyzing data structure.`, null, true);
             
-            fetch(`${API_BASE}/api/workbooks/${wb}/select`, { method: 'POST' })
+            const selectUrl = new URL(`${API_BASE}/api/workbooks/${encodeURIComponent(wb)}/select`);
+            if (activeTableName) selectUrl.searchParams.set('table_name', activeTableName);
+            fetch(selectUrl.toString(), { method: 'POST' })
                 .then(res => res.json())
                 .then(data => {
+                    if (data.error) {
+                        throw new Error(data.error);
+                    }
                     chatMessages.innerHTML = '';
                     chatInput.disabled = false;
                     sendBtn.disabled = false;
-                    addMessage('bot', `🎉 <strong>${wb}</strong> is ready! I've analyzed the data and built a semantic index. Ask me anything!`, null, true);
+                    const history = Array.isArray(data.history) ? data.history : [];
+                    if (history.length > 0) {
+                        history.forEach((item) => {
+                            if (!item || !item.role || !item.content) return;
+                            if (item.role === 'user') addMessage('user', item.content);
+                            if (item.role === 'assistant') addMessage('bot', item.content);
+                        });
+                    } else {
+                        addMessage('bot', `🎉 <strong>${wb}</strong> is ready! I've analyzed the data and built a semantic index. Ask me anything!`, null, true);
+                    }
                     chatInput.focus();
                 })
                 .catch(error => {
@@ -1199,11 +1212,15 @@
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         workbook: currentWorkbook,
+                        table_name: activeTableName || undefined,
                         message: message
                     })
                 });
 
                 const data = await res.json();
+                if (!res.ok || data.error) {
+                    throw new Error(data.error || `HTTP ${res.status}`);
+                }
                 loadingEl.remove();
                 
                 addMessage('bot', data.response, data.source);

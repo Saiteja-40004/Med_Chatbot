@@ -11,21 +11,22 @@ import hashlib
 import os
 import io
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from pathlib import Path
 from typing import Optional, Dict, List, Any, Tuple
 from dotenv import load_dotenv
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, text
 
 from db import SessionLocal, engine, Base
-from models import ChatMessage, WorkbookFile
+from models import ChatMessage
 
 # Import RAG modules
 from vector_store import VectorStore, get_vector_store
 from graph_rag_utils import GraphRAGManager, format_graph_context
+from exact_engine import detect_query_intent, answer_exact_intent
 
 load_dotenv()
 
@@ -60,6 +61,8 @@ MAX_HISTORY = 5
 CACHE_SIZE = 100
 VECTOR_MIN_SCORE = float(os.getenv("VECTOR_MIN_SCORE", "0.55"))
 GRAPH_MIN_SCORE = float(os.getenv("GRAPH_MIN_SCORE", "0.65"))
+DEFAULT_FILE_SOURCE_TABLE = os.getenv("FILE_SOURCE_TABLE", "workbook_files")
+DB_SCHEMA = os.getenv("SCHEMA", "clinical_lilly")
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # STATE
@@ -67,6 +70,7 @@ GRAPH_MIN_SCORE = float(os.getenv("GRAPH_MIN_SCORE", "0.65"))
 
 workbooks: Dict[str, Dict[str, pd.DataFrame]] = {}
 cache: Dict[str, str] = {}
+table_file_columns: Dict[str, Tuple[str, str]] = {}
 
 # Batch storage: batch_id -> {doc_name -> {sheet_name -> DataFrame}}
 batches: Dict[str, Dict[str, Dict[str, pd.DataFrame]]] = {}
@@ -75,10 +79,13 @@ batch_metadata: Dict[str, dict] = {}
 # Initialize Vector Store
 try:
     vector_store = get_vector_store()
-    print("✓ Vector Store initialized")
+    if getattr(vector_store, "embedder", None):
+        print("Vector Store initialized (embeddings ready)")
+    else:
+        print("Vector Store initialized (embeddings unavailable; using existing indices only)")
 except Exception as e:
     vector_store = None
-    print(f"✗ Vector Store failed: {e}")
+    print(f"Vector Store failed: {e}")
 
 # Initialize Graph RAG
 try:
@@ -96,6 +103,7 @@ class ChatRequest(BaseModel):
     workbook: str
     message: str
     sheet: Optional[str] = None
+    table_name: Optional[str] = None
 
 class ChatResponse(BaseModel):
     answer: str
@@ -112,8 +120,28 @@ def normalize_workbook_name(name: str) -> str:
     return Path(str(name or "").strip()).name
 
 
-def is_excel_file_name(name: str) -> bool:
-    return Path(name).suffix.lower() in {".xlsx", ".xls"}
+def normalize_table_name(name: Optional[str]) -> str:
+    """Normalize source table name and fallback to default."""
+    table_name = str(name or DEFAULT_FILE_SOURCE_TABLE).strip()
+    if not table_name:
+        return DEFAULT_FILE_SOURCE_TABLE
+    return table_name
+
+
+def is_valid_identifier(name: str) -> bool:
+    return bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name or ""))
+
+
+def dataset_key(table_name: str, workbook: str) -> str:
+    return f"{table_name}:{workbook}"
+
+
+def pick_column(columns: List[str], candidates: List[str]) -> Optional[str]:
+    lower_map = {col.lower(): col for col in columns}
+    for candidate in candidates:
+        if candidate in lower_map:
+            return lower_map[candidate]
+    return None
 
 
 def load_workbook_bytes(file_name: str, file_data: bytes) -> Dict[str, pd.DataFrame]:
@@ -127,19 +155,137 @@ def load_workbook_bytes(file_name: str, file_data: bytes) -> Dict[str, pd.DataFr
     xls = pd.ExcelFile(stream, engine=engine)
     return {sheet: pd.read_excel(xls, sheet_name=sheet, engine=engine) for sheet in xls.sheet_names}
 
+async def list_table_columns(table_name: str) -> List[str]:
+    if not is_valid_identifier(table_name):
+        raise ValueError("Invalid table name")
+    async with SessionLocal() as session:
+        result = await session.execute(
+            text(
+                """
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_schema = :schema_name
+                  AND table_name = :table_name
+                ORDER BY ordinal_position
+                """
+            ),
+            {"schema_name": DB_SCHEMA, "table_name": table_name},
+        )
+        return [row[0] for row in result.all()]
 
-async def get_workbook_record(workbook: str) -> Optional[WorkbookFile]:
-    """Fetch workbook binary payload from database by name."""
+
+async def resolve_file_columns(table_name: str) -> Tuple[str, str]:
+    """Resolve name/file_data columns for a source table."""
+    if table_name in table_file_columns:
+        return table_file_columns[table_name]
+
+    columns = await list_table_columns(table_name)
+    if not columns:
+        raise ValueError(f"Table '{table_name}' not found in schema '{DB_SCHEMA}'")
+
+    name_col = pick_column(
+        columns,
+        ["name", "file_name", "filename", "workbook", "workbook_name", "title"],
+    )
+    data_col = pick_column(
+        columns,
+        ["file_data", "data", "content", "blob_data", "file_blob", "bytes"],
+    )
+
+    if not name_col or not data_col:
+        raise ValueError(
+            f"Table '{table_name}' is not a file table. "
+            f"Detected columns: {', '.join(columns)}"
+        )
+
+    table_file_columns[table_name] = (name_col, data_col)
+    return name_col, data_col
+
+
+async def table_exists(table_name: str) -> bool:
+    return bool(await list_table_columns(table_name))
+
+
+async def get_workbook_record_from_table(
+    workbook: str, table_name: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    """Fetch workbook binary payload from a specific table by name."""
     wb_name = normalize_workbook_name(workbook)
+    source_table = normalize_table_name(table_name)
+    if not wb_name:
+        return None
+
+    name_col, data_col = await resolve_file_columns(source_table)
+    sql = text(
+        f"""
+        SELECT "{name_col}" AS name, "{data_col}" AS file_data
+        FROM "{DB_SCHEMA}"."{source_table}"
+        WHERE "{name_col}" = :workbook_name
+        LIMIT 1
+        """
+    )
     async with SessionLocal() as session:
-        return await session.scalar(select(WorkbookFile).where(WorkbookFile.name == wb_name))
+        row = (await session.execute(sql, {"workbook_name": wb_name})).mappings().first()
+    return dict(row) if row else None
 
 
-async def list_workbook_names_db() -> List[str]:
-    """List all workbook names stored in database."""
+async def load_relational_table_sheets(table_name: str) -> Dict[str, pd.DataFrame]:
+    """Load a regular SQL table as one dataframe sheet."""
+    if not await table_exists(table_name):
+        raise ValueError(f"Table '{table_name}' not found in schema '{DB_SCHEMA}'")
+    sql = text(f'SELECT * FROM "{DB_SCHEMA}"."{table_name}"')
     async with SessionLocal() as session:
-        result = await session.execute(select(WorkbookFile.name).order_by(WorkbookFile.name.asc()))
-        return list(result.scalars().all())
+        rows = (await session.execute(sql)).mappings().all()
+    df = pd.DataFrame([dict(r) for r in rows]) if rows else pd.DataFrame()
+    return {table_name: df}
+
+
+async def list_workbook_names_db(table_name: Optional[str] = None) -> List[str]:
+    """List workbook names from a file table; fallback to relational table name."""
+    source_table = normalize_table_name(table_name)
+    try:
+        name_col, _ = await resolve_file_columns(source_table)
+        sql = text(f'SELECT "{name_col}" FROM "{DB_SCHEMA}"."{source_table}" ORDER BY "{name_col}" ASC')
+        async with SessionLocal() as session:
+            result = await session.execute(sql)
+            return list(result.scalars().all())
+    except Exception:
+        if await table_exists(source_table):
+            return [source_table]
+        raise
+
+
+async def preload_workbooks_from_db(table_name: Optional[str] = None) -> None:
+    """Preload only file-table records at startup; relational tables are lazy-loaded."""
+    source_table = normalize_table_name(table_name)
+    try:
+        name_col, data_col = await resolve_file_columns(source_table)
+    except Exception as e:
+        print(f"? DB preload skipped for table '{source_table}': {e}")
+        return
+
+    sql = text(f'SELECT "{name_col}" AS name, "{data_col}" AS file_data FROM "{DB_SCHEMA}"."{source_table}"')
+    async with SessionLocal() as session:
+        records = (await session.execute(sql)).all()
+
+    loaded = 0
+    failed = 0
+    for wb_name, file_data in records:
+        safe_name = normalize_workbook_name(wb_name)
+        if not safe_name:
+            failed += 1
+            continue
+        key = dataset_key(source_table, safe_name)
+        try:
+            sheets = load_workbook_bytes(safe_name, file_data)
+            workbooks[key] = sheets
+            index_workbook(key, sheets)
+            loaded += 1
+        except Exception as e:
+            failed += 1
+            print(f"? Failed to preload '{safe_name}': {e}")
+
+    print(f"? DB preload complete ({source_table}): loaded={loaded}, failed={failed}")
 
 
 def clean(text: str) -> str:
@@ -174,6 +320,26 @@ GENERAL_TOPIC_TERMS = {
     "technology", "politics", "language", "meaning", "definition"
 }
 
+SUMMARY_INTENT_PHRASES = [
+    "summary",
+    "overview",
+    "describe the data",
+    "data insights",
+    "what is this file about",
+    "what is this dataset about",
+    "about this file",
+    "about this dataset",
+    "anything about this file",
+    "anything about this dataset",
+]
+
+QUERY_SYNONYMS: Dict[str, str] = {
+    "file": "dataset",
+    "workbook": "dataset",
+    "sheet": "table",
+    "about": "summary",
+}
+
 
 def normalize_key(text: str) -> str:
     return re.sub(r'[^a-z0-9]+', '', str(text).lower())
@@ -181,6 +347,37 @@ def normalize_key(text: str) -> str:
 
 def normalize_text(text: str) -> str:
     return re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9]+', ' ', str(text).lower())).strip()
+
+
+def apply_query_synonyms(text: str) -> str:
+    """Normalize intent phrasing so regex/classifiers are less brittle."""
+    msg = normalize_text(text)
+    if not msg:
+        return msg
+    msg = re.sub(r"\b(anything|everything)\s+(about)\b", r"summary", msg)
+    for src, dst in QUERY_SYNONYMS.items():
+        msg = re.sub(rf"\b{re.escape(src)}\b", dst, msg)
+    msg = re.sub(r"\s+", " ", msg).strip()
+    return msg
+
+
+def is_summary_like_query(text: str) -> bool:
+    msg = apply_query_synonyms(text)
+    return any(phrase in msg for phrase in SUMMARY_INTENT_PHRASES)
+
+
+def compact_schema_context(sheets: Dict[str, pd.DataFrame], max_cols: int = 20) -> str:
+    """Small schema-only context for final LLM fallback."""
+    lines = ["Compact schema context:"]
+    for sheet_name, df in sheets.items():
+        cols = [str(c) for c in df.columns[:max_cols]]
+        suffix = ", ..." if len(df.columns) > max_cols else ""
+        lines.append(f"{sheet_name}: rows={len(df)}, columns={', '.join(cols)}{suffix}")
+    return "\n".join(lines)
+
+
+def log_route_decision(dataset_id: str, query: str, steps: List[str]) -> None:
+    print(f"[route] dataset={dataset_id} query={query!r} steps={' > '.join(steps)}")
 
 
 def has_data_hint_terms(message: str) -> bool:
@@ -259,7 +456,52 @@ def wants_explanation(query: str) -> bool:
     )
 
 
-def polish_answer(answer: str, query: str, max_lines: int = 18) -> str:
+def should_use_deterministic(query: str, method: Optional[str]) -> bool:
+    """
+    Decide whether a deterministic result should be returned directly.
+    Deterministic should be used for explicit exact-intent queries.
+    """
+    if not method:
+        return False
+
+    q = apply_query_synonyms(query)
+    exact_intent = bool(
+        re.search(
+            r"\b("
+            r"id\s*\d+|where|how many|count|sum|average|mean|min|max|minimum|maximum|"
+            r"unique|distinct|columns?|schema|fields?|sheets?|rows?|records?|entries?|"
+            r"for\s+(all|each|every)|\bwhat is\b|\bshow\b|\blist\b"
+            r")\b",
+            q,
+        )
+    )
+
+    always_exact = {
+        "DeterministicIDLookup",
+        "DeterministicLookup",
+        "DeterministicWhereCount",
+        "DeterministicNumericStats",
+        "DeterministicIDList",
+    }
+    explicit_ops = {
+        "DeterministicColumns",
+        "DeterministicSheets",
+        "DeterministicRowCount",
+        "DeterministicListValues",
+    }
+
+    if method in always_exact:
+        return True
+    if method in explicit_ops:
+        return exact_intent
+    if method == "DeterministicSummary":
+        return is_summary_like_query(q) and not wants_explanation(q)
+    return False
+
+
+
+
+def polish_answer(answer: str, query: str, max_lines: int = 30) -> str:
     """Trim boilerplate and keep responses concise unless explanation is requested."""
     text = clean(answer)
     if not text:
@@ -305,7 +547,7 @@ def polish_answer(answer: str, query: str, max_lines: int = 18) -> str:
     if not explanation_mode:
         filtered = filtered[:max_lines]
         compact = "\n".join(filtered)
-        return compact[:1500].strip()
+        return compact[:2500].strip()
 
     return "\n".join(filtered[: max_lines + 10]).strip()
 
@@ -434,60 +676,6 @@ def apply_condition(df: pd.DataFrame, column: str, operator: str, value: str) ->
     return pd.Series([False] * len(df), index=df.index)
 
 
-def infer_value_filter(
-    df: pd.DataFrame,
-    value_text: str,
-    exclude_columns: Optional[List[str]] = None,
-) -> Optional[Tuple[str, pd.Series]]:
-    """
-    Infer the most likely filter column for a free-form value (e.g., 'cancer').
-    Returns (column_name, boolean_mask) when a likely match exists.
-    """
-    value = str(value_text or "").strip().strip('"\'')
-    value_norm = normalize_text(value)
-    if not value_norm:
-        return None
-
-    excluded = {str(c).strip().lower() for c in (exclude_columns or [])}
-    best_score = -1.0
-    best_col: Optional[str] = None
-    best_mask: Optional[pd.Series] = None
-
-    row_count = max(len(df), 1)
-    for col in df.columns:
-        col_name = str(col)
-        if col_name.strip().lower() in excluded:
-            continue
-
-        series = df[col].astype(str).str.strip()
-        lowered = series.str.lower()
-        exact_mask = lowered == value_norm
-        contains_mask = lowered.str.contains(re.escape(value_norm), case=False, na=False)
-        exact_count = int(exact_mask.sum())
-        contains_count = int(contains_mask.sum())
-        if exact_count == 0 and contains_count == 0:
-            continue
-
-        # Avoid overly broad weak matches that cover almost all rows.
-        coverage = contains_count / row_count
-        if exact_count == 0 and coverage > 0.95:
-            continue
-
-        score = exact_count * 5 + contains_count
-        col_low = col_name.lower()
-        if any(k in col_low for k in ["condition", "disease", "diagnos", "indication", "reason", "type", "category", "group", "class", "status"]):
-            score += 3
-
-        if score > best_score:
-            best_score = score
-            best_col = col_name
-            best_mask = exact_mask if exact_count > 0 else contains_mask
-
-    if best_col is None or best_mask is None:
-        return None
-    return best_col, best_mask
-
-
 def workbook_overview(sheets: Dict[str, pd.DataFrame]) -> str:
     """Deterministic workbook summary."""
     total_rows = sum(len(df) for df in sheets.values())
@@ -501,354 +689,39 @@ def workbook_overview(sheets: Dict[str, pd.DataFrame]) -> str:
     return "\n".join(lines)
 
 
-def column_snapshot(df: pd.DataFrame, column: str, top_n: int = 8) -> str:
-    """Compact profile for a single column."""
-    series = df[column]
-    non_null = int(series.notna().sum())
-    unique_count = int(series.nunique(dropna=True))
-    lines = [
-        f"Column: {column}",
-        f"Non-null values: {non_null}",
-        f"Unique values: {unique_count}",
-    ]
-
-    if non_null > 0:
-        top_values = series.dropna().astype(str).str.strip().value_counts().head(top_n)
-        if not top_values.empty:
-            rendered = ", ".join(f"{idx} ({count})" for idx, count in top_values.items())
-            lines.append(f"Top values: {rendered}")
-    return "\n".join(lines)
-
-
-def split_requested_fields(text: str) -> List[str]:
-    """Split a multi-field request into likely column references."""
-    cleaned = normalize_text(text)
-    cleaned = re.sub(r'\b(the|all|column|columns|field|fields|value|values)\b', ' ', cleaned)
-    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
-    if not cleaned:
-        return []
-
-    parts = re.split(r'\s*(?:,| and | & |\+ )\s*', cleaned)
-    return [p.strip() for p in parts if p.strip()]
-
-
 def deterministic_data_answer(sheets: Dict[str, pd.DataFrame], query: str) -> Tuple[Optional[str], Optional[str]]:
     """
-    Answer common analytics queries deterministically with pandas.
-    Returns (answer, method) or (None, None) if no deterministic match.
+    Backward-compatible deterministic entrypoint.
+    Uses the generic exact-intent engine and only minimal summary/schema logic.
     """
-    q = query.strip()
-    q_lower = q.lower()
-    sheet_mentions = find_sheet_mentions(q, sheets)
-    sheet_hint = sheet_mentions[0] if sheet_mentions else None
+    q = apply_query_synonyms(query)
+    answer, method = answer_exact_intent(
+        sheets,
+        q,
+        apply_query_synonyms=apply_query_synonyms,
+        is_summary_like_query=is_summary_like_query,
+        wants_explanation=wants_explanation,
+        find_sheet_mentions=find_sheet_mentions,
+        best_matching_column=best_matching_column,
+        parse_condition=parse_condition,
+        apply_condition=apply_condition,
+        normalize_key=normalize_key,
+    )
+    if answer:
+        return answer, method
 
-    # Sheet listing
-    if re.search(r'\b(list|show|what are|which)\b.*\bsheets?\b', q_lower):
-        return f"Sheets: {', '.join(sheets.keys())}", "DeterministicSheets"
+    # Keep only minimal deterministic summary/schema paths.
+    if is_summary_like_query(q) and not re.search(r"\b\d+\b", q):
+        return workbook_overview(sheets), "DeterministicSummary"
 
-    # Row count
-    if re.search(r'\b(how many|count|number of)\b.*\b(rows?|records?|entries?)\b', q_lower):
-        if sheet_hint:
-            return f"Sheet '{sheet_hint}' has {len(sheets[sheet_hint])} rows.", "DeterministicRowCount"
-
-        total = sum(len(df) for df in sheets.values())
-        parts = [f"{name}: {len(df)}" for name, df in sheets.items()]
-        return f"Total rows across workbook: {total}. Breakdown -> {', '.join(parts)}.", "DeterministicRowCount"
-
-    # Column list / schema
-    if re.search(r'\b(columns?|schema|fields?)\b', q_lower) and re.search(r'\b(list|show|what|which|available)\b', q_lower):
+    if re.search(r'\b(columns?|schema|fields?)\b', q) and re.search(r'\b(list|show|what|which|available)\b', q):
+        sheet_mentions = find_sheet_mentions(q, sheets)
+        sheet_hint = sheet_mentions[0] if sheet_mentions else None
         if sheet_hint:
             cols = ", ".join(str(c) for c in sheets[sheet_hint].columns)
             return f"Columns in '{sheet_hint}': {cols}", "DeterministicColumns"
-
-        sheet_lines = []
-        for sheet_name, df in sheets.items():
-            sheet_lines.append(f"{sheet_name}: {', '.join(str(c) for c in df.columns)}")
+        sheet_lines = [f"{sheet_name}: {', '.join(str(c) for c in df.columns)}" for sheet_name, df in sheets.items()]
         return "Workbook columns by sheet:\n" + "\n".join(sheet_lines), "DeterministicColumns"
-
-    # Multi-column projection: "what are A and B for all C"
-    projection_match = re.search(
-        r'^(?:what are|show|list|give me|tell me)\s+(.+?)\s+(?:for|of)\s+(?:all|each|every)\s+(.+)$',
-        q_lower,
-    )
-    if projection_match:
-        target_text = projection_match.group(1).strip().rstrip("?.!")
-        key_text = projection_match.group(2).strip().rstrip("?.!")
-        key_text = re.sub(r'\b(the|all)\b', ' ', key_text)
-        key_text = re.sub(r"\'s\b", "", key_text)
-        key_text = re.sub(r'\s+', ' ', key_text).strip()
-
-        target_refs = split_requested_fields(target_text)
-        if target_refs and key_text:
-            candidate_sheets = [sheet_hint] if sheet_hint else list(sheets.keys())
-            for sheet_name in candidate_sheets:
-                scoped = {sheet_name: sheets[sheet_name]}
-                key_match = best_matching_column(key_text, scoped, sheet_hint=sheet_name)
-                if not key_match:
-                    continue
-
-                _, key_col = key_match
-                target_cols: List[str] = []
-                failed = False
-                for ref in target_refs:
-                    col_match = best_matching_column(ref, scoped, sheet_hint=sheet_name)
-                    if not col_match:
-                        failed = True
-                        break
-                    _, col_name = col_match
-                    target_cols.append(col_name)
-
-                if failed or not target_cols:
-                    continue
-
-                selected_cols = [key_col]
-                for col_name in target_cols:
-                    if col_name not in selected_cols:
-                        selected_cols.append(col_name)
-
-                result_df = sheets[sheet_name][selected_cols].copy()
-                result_df = result_df[result_df[key_col].notna()].drop_duplicates()
-                if result_df.empty:
-                    continue
-
-                numeric_key = pd.to_numeric(result_df[key_col], errors="coerce")
-                if numeric_key.notna().any():
-                    result_df = result_df.assign(_sort=numeric_key).sort_values(by=["_sort", key_col]).drop(columns=["_sort"])
-                else:
-                    result_df = result_df.sort_values(by=key_col, key=lambda s: s.astype(str).str.lower())
-
-                total_rows = len(result_df)
-                max_rows = 300
-                shown = result_df.head(max_rows)
-                lines = [" | ".join(selected_cols)]
-                for _, row in shown.iterrows():
-                    values: List[str] = []
-                    for col_name in selected_cols:
-                        val = row[col_name]
-                        if pd.isna(val):
-                            values.append("")
-                        elif isinstance(val, float) and val.is_integer():
-                            values.append(str(int(val)))
-                        else:
-                            values.append(str(val))
-                    lines.append(" | ".join(values))
-
-                if total_rows > max_rows:
-                    lines.append(f"... showing first {max_rows} of {total_rows} rows.")
-
-                return (
-                    f"Requested fields for all '{key_col}' values in '{sheet_name}' ({total_rows} rows):\n"
-                    + "\n".join(lines),
-                    "DeterministicProjection",
-                )
-
-    # Target-for-value lookup: "what is treatment for cancer"
-    target_for_value_match = re.search(
-        r'^(?:what is|what are|show|tell me|give me|list)\s+(.+?)\s+(?:given\s+)?for\s+(.+)$',
-        q_lower,
-    )
-    if target_for_value_match:
-        target_ref = target_for_value_match.group(1).strip().rstrip("?.!")
-        condition_ref = target_for_value_match.group(2).strip().rstrip("?.!")
-        condition_ref = re.sub(r'\b(the|a|an)\b', ' ', condition_ref)
-        condition_ref = re.sub(r'\s+', ' ', condition_ref).strip()
-        if target_ref and condition_ref:
-            candidate_sheets = [sheet_hint] if sheet_hint else list(sheets.keys())
-            for sheet_name in candidate_sheets:
-                scoped = {sheet_name: sheets[sheet_name]}
-                target_match = best_matching_column(target_ref, scoped, sheet_hint=sheet_name)
-                if not target_match:
-                    continue
-                _, target_col = target_match
-
-                inferred = infer_value_filter(sheets[sheet_name], condition_ref, exclude_columns=[target_col])
-                if not inferred:
-                    continue
-
-                condition_col, mask = inferred
-                rows = sheets[sheet_name][mask]
-                if rows.empty:
-                    continue
-
-                values = rows[target_col].dropna().astype(str).str.strip()
-                values = values[values != ""].unique().tolist()
-                if not values:
-                    continue
-
-                values = sorted(values, key=lambda v: v.lower())
-                if len(values) <= 30:
-                    return (
-                        f"{target_col} for {condition_col} matching '{condition_ref}' in '{sheet_name}': "
-                        + ", ".join(values),
-                        "DeterministicInferredLookup",
-                    )
-                return (
-                    f"{target_col} for {condition_col} matching '{condition_ref}' in '{sheet_name}' has {len(values)} values. "
-                    f"First 30: {', '.join(values[:30])}",
-                    "DeterministicInferredLookup",
-                )
-
-    # Generic ID lookup:
-    id_lookup_match = re.search(r'(?:\b[a-z]+\b\s*)?id\s*(\d+)', q_lower)
-    if id_lookup_match:
-        study_id = id_lookup_match.group(1)
-        # Search for study_id in all sheets
-        for sheet_name, df in sheets.items():
-            id_cols = [c for c in df.columns if 'id' in str(c).lower()]
-            for id_col in id_cols:
-                try:
-                    if pd.api.types.is_numeric_dtype(df[id_col]):
-                        matches = df[df[id_col] == int(study_id)]
-                    else:
-                        matches = df[df[id_col].astype(str) == study_id]
-                    if not matches.empty:
-                        row = matches.iloc[0]
-                        row_data = [f"{c}: {row[c]}" for c in df.columns if pd.notna(row[c])]
-                        return f"Study ID {study_id} in '{sheet_name}':\n" + "\n".join(row_data[:15]), "DeterministicIDLookup"
-                except Exception:
-                    continue
-
-    # Summary / overview (only if no numbers/IDs in query)
-    if any(term in q_lower for term in ["summary", "overview", "describe the data", "data insights"]):
-        # Don't show summary if query has specific IDs/numbers - let RAG handle it
-        if re.search(r'\b\d+\b', q):
-            pass  # Has numbers, let it go to RAG
-        else:
-            return workbook_overview(sheets), "DeterministicSummary"
-
-    # Single-field intent: short query likely refers to a column name, e.g. "sponsors"
-    short_tokens = normalize_text(q).split()
-    has_question_verb = bool(re.search(r'\b(what|show|list|tell|give|how|which|find|get)\b', q_lower))
-    if 1 <= len(short_tokens) <= 3 and not has_question_verb:
-        match = best_matching_column(q, sheets, sheet_hint=sheet_hint)
-        if match:
-            sheet_name, col_name = match
-            snapshot = column_snapshot(sheets[sheet_name], col_name, top_n=10)
-            return (
-                f"Interpreting '{q}' as column '{col_name}' in sheet '{sheet_name}'.\n{snapshot}",
-                "DeterministicColumnIntent",
-            )
-
-    # List/show all values for a column, e.g. "list all sponsors in the file"
-    list_values_intent = bool(re.search(r'\b(list|show|give|tell)\b', q_lower)) and bool(
-        re.search(r'\b(all|values?)\b', q_lower)
-    )
-    if list_values_intent and not re.search(r'\b(rows?|records?|columns?|sheets?|where|summary|overview|count)\b', q_lower):
-        match = best_matching_column(q, sheets, sheet_hint=sheet_hint)
-        if match:
-            sheet_name, col_name = match
-            series = sheets[sheet_name][col_name].dropna().astype(str).str.strip()
-            series = series[series != ""]
-            unique_vals = sorted(series.unique().tolist(), key=lambda v: str(v).lower())
-            if not unique_vals:
-                return f"Column '{col_name}' in '{sheet_name}' has no non-empty values.", "DeterministicListValues"
-            if len(unique_vals) <= 100:
-                return (
-                    f"All unique values in '{col_name}' ({sheet_name}) [{len(unique_vals)}]: "
-                    + ", ".join(unique_vals),
-                    "DeterministicListValues",
-                )
-            return (
-                f"Column '{col_name}' ({sheet_name}) has {len(unique_vals)} unique values. "
-                f"First 100 values: {', '.join(unique_vals[:100])}",
-                "DeterministicListValues",
-            )
-
-    # Unique values for a column
-    unique_match = re.search(r'(?:unique|distinct|different)\s+values?\s+(?:in|for|of)\s+(.+)$', q_lower)
-    if unique_match:
-        col_ref = unique_match.group(1).strip().rstrip("?.!")
-        match = best_matching_column(col_ref, sheets, sheet_hint=sheet_hint)
-        if match:
-            sheet_name, col_name = match
-            vals = sheets[sheet_name][col_name].dropna().astype(str).unique().tolist()
-            if len(vals) <= 50:
-                return f"Unique values in '{col_name}' ({sheet_name}): {', '.join(vals)}", "DeterministicUniqueValues"
-            sample = ", ".join(vals[:50])
-            return (
-                f"Column '{col_name}' ({sheet_name}) has {len(vals)} unique values. "
-                f"First 50 values: {sample}",
-                "DeterministicUniqueValues",
-            )
-
-    # Missing values for a column
-    stats_match = re.search(r'(average|mean|sum|min(?:imum)?|max(?:imum)?)\s+(?:of|for)?\s+(.+)$', q_lower)
-    if stats_match:
-        stat_name = stats_match.group(1)
-        col_ref = stats_match.group(2).strip().rstrip("?.!")
-        match = best_matching_column(col_ref, sheets, sheet_hint=sheet_hint)
-        if match:
-            sheet_name, col_name = match
-            series = pd.to_numeric(sheets[sheet_name][col_name], errors="coerce").dropna()
-            if series.empty:
-                return f"Column '{col_name}' in '{sheet_name}' is not numeric.", "DeterministicNumericStats"
-            if stat_name in {"average", "mean"}:
-                return f"Average of '{col_name}' ({sheet_name}) is {series.mean():.4f}.", "DeterministicNumericStats"
-            if stat_name == "sum":
-                return f"Sum of '{col_name}' ({sheet_name}) is {series.sum():.4f}.", "DeterministicNumericStats"
-            if stat_name.startswith("min"):
-                return f"Minimum of '{col_name}' ({sheet_name}) is {series.min():.4f}.", "DeterministicNumericStats"
-            return f"Maximum of '{col_name}' ({sheet_name}) is {series.max():.4f}.", "DeterministicNumericStats"
-
-    # Conditional counts
-    where_match = re.search(r'\bhow many\b.*\bwhere\b\s+(.+)$', q_lower)
-    if where_match:
-        cond = parse_condition(where_match.group(1))
-        if cond:
-            left, op, right = cond
-            total = 0
-            sheet_parts = []
-            candidate_sheets = [sheet_hint] if sheet_hint else list(sheets.keys())
-            for sheet_name in candidate_sheets:
-                match = best_matching_column(left, {sheet_name: sheets[sheet_name]}, sheet_hint=sheet_name)
-                if not match:
-                    continue
-                _, col_name = match
-                mask = apply_condition(sheets[sheet_name], col_name, op, right)
-                count = int(mask.sum())
-                total += count
-                sheet_parts.append(f"{sheet_name}: {count}")
-
-            if sheet_parts:
-                return f"Matching rows: {total}. Breakdown -> {', '.join(sheet_parts)}.", "DeterministicWhereCount"
-
-    # Direct lookup: "what is X for Y = Z"
-    lookup_match = re.search(r'^(?:what is|show|tell me|give me)\s+(.+?)\s+(?:for|of)\s+(.+)$', q_lower)
-    if lookup_match:
-        target_ref = lookup_match.group(1).strip()
-        condition_ref = lookup_match.group(2).strip().rstrip("?.!")
-        condition = parse_condition(condition_ref)
-
-        if not condition:
-            # Pattern like "customer id 1236" or "invoice id 42"
-            number_match = re.search(r'(.+?)\s+(\d+(?:\.\d+)?)$', condition_ref)
-            if number_match:
-                condition = (number_match.group(1).strip(), "=", number_match.group(2).strip())
-
-        if condition:
-            left, op, right = condition
-            candidate_sheets = [sheet_hint] if sheet_hint else list(sheets.keys())
-            for sheet_name in candidate_sheets:
-                target_match = best_matching_column(target_ref, {sheet_name: sheets[sheet_name]}, sheet_hint=sheet_name)
-                key_match = best_matching_column(left, {sheet_name: sheets[sheet_name]}, sheet_hint=sheet_name)
-                if not target_match or not key_match:
-                    continue
-
-                _, target_col = target_match
-                _, key_col = key_match
-                mask = apply_condition(sheets[sheet_name], key_col, op, right)
-                rows = sheets[sheet_name][mask]
-                if not rows.empty:
-                    values = rows[target_col].dropna().astype(str).unique().tolist()
-                    if not values:
-                        return f"Found matching row in '{sheet_name}', but '{target_col}' is empty.", "DeterministicLookup"
-                    if len(values) == 1:
-                        return f"{target_col} for {key_col} {op} {right} in '{sheet_name}' is {values[0]}.", "DeterministicLookup"
-                    return (
-                        f"{target_col} for {key_col} {op} {right} in '{sheet_name}' has multiple values: "
-                        + ", ".join(values[:10]),
-                        "DeterministicLookup",
-                    )
 
     return None, None
 
@@ -878,16 +751,21 @@ def classify_query(message: str, sheets: Dict[str, pd.DataFrame]) -> str:
     if not msg:
         return "general"
 
-    if looks_like_general_conversation(msg, sheets):
+    semantic_msg = apply_query_synonyms(msg)
+
+    if is_summary_like_query(semantic_msg):
+        return "data"
+
+    if looks_like_general_conversation(semantic_msg, sheets):
         return "general"
 
-    if query_mentions_schema(msg, sheets):
+    if query_mentions_schema(semantic_msg, sheets):
         return "data"
 
-    if is_explicit_data_request(msg) or has_data_hint_terms(msg):
+    if is_explicit_data_request(semantic_msg) or has_data_hint_terms(semantic_msg):
         return "data"
 
-    if re.search(r'\b\d+\b', msg) and any(t in msg for t in ["id", "row", "record", "value", "code", "number"]):
+    if re.search(r'\b\d+\b', semantic_msg) and any(t in semantic_msg for t in ["id", "row", "record", "value", "code", "number"]):
         return "data"
 
     return "data"
@@ -955,6 +833,38 @@ async def ask_llm_general(question: str, workbook: Optional[str] = None) -> str:
         return f"Hello! I'm here to help. Error connecting to LLM: {e}"
 
 
+async def rewrite_query_for_data(question: str, workbook: Optional[str] = None) -> str:
+    """Use LLM to rewrite vague prompts into concise data-oriented queries."""
+    try:
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Rewrite the user message into one concise data-analysis query for a tabular dataset. "
+                    "Keep meaning intact, do not invent columns, output only rewritten query."
+                ),
+            },
+            {"role": "user", "content": question},
+        ]
+        if workbook:
+            history = await get_recent_history(workbook, 4)
+            if history:
+                messages[1:1] = history
+
+        response = ollama.chat(
+            model=OLLAMA_MODEL,
+            messages=messages,
+            options={
+                "num_predict": 60,
+                "temperature": 0.1,
+            },
+        )
+        rewritten = clean(response["message"]["content"])
+        return rewritten or question
+    except Exception:
+        return question
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # CORE: CONTEXT BUILDER (Vector Search + Graph RAG - Optimized for Speed)
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -966,7 +876,7 @@ def build_context(sheets: Dict[str, pd.DataFrame], query: str, workbook_name: st
     """
     ctx: List[str] = []
     methods: List[str] = []
-    query_lower = query.lower()
+    query_lower = apply_query_synonyms(query)
     numbers = re.findall(r'\b\d+\b', query)
     query_terms = [term for term in re.findall(r'[a-z0-9]+', query_lower) if len(term) > 2]
 
@@ -979,13 +889,15 @@ def build_context(sheets: Dict[str, pd.DataFrame], query: str, workbook_name: st
             return True
         return len(query_lower) >= 4 and query_lower in text_norm
 
-    summary_intent = any(
-        term in query_lower
-        for term in ["summary", "overview", "describe the data", "data insights", "distribution", "pattern"]
+    summary_intent = is_summary_like_query(query_lower) or any(
+        term in query_lower for term in ["distribution", "pattern"]
     )
     schema_intent = any(term in query_lower for term in ["columns", "schema", "fields", "sheet", "sheets"])
     tabular_intent = bool(re.search(r'\bfor\s+(all|each|every)\b', query_lower))
     short_query = len(normalize_text(query).split()) <= 3
+    soft_intent = summary_intent or bool(re.search(r"\b(about|describe|high level|overall|anything)\b", query_lower))
+    vector_threshold = max(0.30, VECTOR_MIN_SCORE - 0.15) if soft_intent else VECTOR_MIN_SCORE
+    graph_threshold = max(0.35, GRAPH_MIN_SCORE - 0.15) if soft_intent else GRAPH_MIN_SCORE
 
     # Exact ID/value lookup hints
     if numbers:
@@ -1039,7 +951,7 @@ def build_context(sheets: Dict[str, pd.DataFrame], query: str, workbook_name: st
     if vector_store and workbook_name:
         try:
             vector_results = vector_store.hybrid_search(workbook_name, query, top_k=3)
-            vector_results = [r for r in vector_results if r.get("score", 0.0) >= VECTOR_MIN_SCORE]
+            vector_results = [r for r in vector_results if r.get("score", 0.0) >= vector_threshold]
             if vector_results:
                 methods.append("Vector")
                 ctx.append("--- Top semantic matches ---")
@@ -1058,7 +970,7 @@ def build_context(sheets: Dict[str, pd.DataFrame], query: str, workbook_name: st
             graph_results = graph_rag.retrieve(workbook_name, query, top_k=3)
             graph_results = [
                 r for r in graph_results
-                if r.get("score", 0.0) >= GRAPH_MIN_SCORE and has_term_overlap(str(r.get("name", "")))
+                if r.get("score", 0.0) >= graph_threshold and has_term_overlap(str(r.get("name", "")))
             ]
             if graph_results:
                 methods.append("Graph")
@@ -1108,7 +1020,7 @@ def build_context(sheets: Dict[str, pd.DataFrame], query: str, workbook_name: st
 
 SYSTEM_PROMPT = """You are DataMind, an intelligent data analyst assistant.
 
-You are given DATA CONTEXT from workbooks. Answer the exact user question first.
+You are given DATA CONTEXT from workbooks. Understand the user's question and answer it based on approach that you need to follow for that query.
 
 RESPONSE REQUIREMENTS:
 1. For specific lookups, return only the requested field(s) first.
@@ -1120,7 +1032,7 @@ RESPONSE REQUIREMENTS:
 Always:
 - Use the exact data from context to support your analysis.
 - Be specific about sheet/column sources.
-- Never fabricate or guess or hallucinate.
+- Never fabricate or guess or hallucinate the answer.
 - Never use speculative phrasing like "educated guess", "I assume", or "might be".
 - If data is missing, note it and focus on what's available."""
 
@@ -1136,7 +1048,7 @@ async def ask_llm(context: str, question: str, workbook: str) -> str:
             model=OLLAMA_MODEL,
             messages=messages,
             options={
-                "num_predict": 200,
+                "num_predict": 500,
                 "temperature": 0.1,
             },
         )
@@ -1152,7 +1064,12 @@ def index_workbook(workbook: str, sheets: Dict[str, pd.DataFrame], force_rebuild
     if vector_store:
         try:
             result = vector_store.build_index(workbook, sheets, force_rebuild=force_rebuild)
-            status["vector"] = f"indexed ({result.get('chunks', 0)} chunks)"
+            if isinstance(result, dict) and result.get("error"):
+                status["vector"] = f"error: {result['error']}"
+            elif isinstance(result, dict) and result.get("message") == "Index already exists":
+                status["vector"] = f"already indexed ({result.get('chunks', 0)} chunks)"
+            else:
+                status["vector"] = f"indexed ({result.get('chunks', 0)} chunks)"
         except Exception as e:
             status["vector"] = f"error: {e}"
 
@@ -1167,27 +1084,44 @@ def index_workbook(workbook: str, sheets: Dict[str, pd.DataFrame], force_rebuild
     return status
 
 
-async def ensure_workbook_loaded(workbook: str) -> Tuple[Optional[Dict[str, pd.DataFrame]], Optional[JSONResponse]]:
-    """Load workbook into memory from database when needed."""
+async def ensure_workbook_loaded(
+    workbook: str, table_name: Optional[str] = None
+) -> Tuple[Optional[Dict[str, pd.DataFrame]], Optional[JSONResponse], Optional[str]]:
+    """Auto-load either workbook bytes from file table or rows from SQL table."""
     wb_name = normalize_workbook_name(workbook)
+    source_table = normalize_table_name(table_name)
+    key = dataset_key(source_table, wb_name)
     if not wb_name:
-        return None, JSONResponse({"error": "Workbook not provided"}, status_code=400)
+        return None, JSONResponse({"error": "Workbook not provided"}, status_code=400), None
 
-    if wb_name in workbooks:
-        return workbooks[wb_name], None
+    if not is_valid_identifier(source_table):
+        return None, JSONResponse({"error": "Invalid table_name"}, status_code=400), None
 
-    record = await get_workbook_record(wb_name)
-    if not record:
-        return None, JSONResponse({"error": "Workbook not found"}, status_code=404)
+    if key in workbooks:
+        return workbooks[key], None, key
 
+    # Mode 1: file-table row with workbook bytes
     try:
-        sheets = load_workbook_bytes(wb_name, record.file_data)
-    except Exception as e:
-        return None, JSONResponse({"error": f"Failed to parse workbook: {e}"}, status_code=400)
+        record = await get_workbook_record_from_table(wb_name, source_table)
+        if record:
+            sheets = load_workbook_bytes(wb_name, record["file_data"])
+            workbooks[key] = sheets
+            index_workbook(key, sheets)
+            return workbooks[key], None, key
+    except Exception:
+        pass
 
-    workbooks[wb_name] = sheets
-    index_workbook(wb_name, sheets)
-    return workbooks[wb_name], None
+    # Mode 2: relational table rows -> dataframe sheet
+    relational_table = wb_name if await table_exists(wb_name) else source_table
+    try:
+        sheets = await load_relational_table_sheets(relational_table)
+    except Exception as e:
+        return None, JSONResponse({"error": str(e)}, status_code=404), None
+
+    rel_key = dataset_key(relational_table, relational_table)
+    workbooks[rel_key] = sheets
+    index_workbook(rel_key, sheets)
+    return workbooks[rel_key], None, rel_key
 
 
 async def remember_turn(workbook: str, user_query: str, assistant_answer: str) -> None:
@@ -1200,101 +1134,53 @@ async def remember_turn(workbook: str, user_query: str, assistant_answer: str) -
 # ===============================================================================
 # ═══════════════════════════════════════════════════════════════════════════════
 
-@app.post("/api/workbooks/upload")
-async def upload_workbook(file: UploadFile = File(...)):
-    """Upload an Excel workbook into PostgreSQL and index it for chat."""
-    wb_name = normalize_workbook_name(file.filename or "")
-    if not wb_name:
-        return JSONResponse({"error": "Filename is required"}, status_code=400)
-    if not is_excel_file_name(wb_name):
-        return JSONResponse({"error": "Only .xlsx and .xls files are supported"}, status_code=400)
-
-    file_data = await file.read()
-    if not file_data:
-        return JSONResponse({"error": "Uploaded file is empty"}, status_code=400)
-
-    try:
-        sheets = load_workbook_bytes(wb_name, file_data)
-    except Exception as e:
-        return JSONResponse({"error": f"Invalid Excel file: {e}"}, status_code=400)
-
-    replaced = False
-    async with SessionLocal() as session:
-        existing = await session.scalar(select(WorkbookFile).where(WorkbookFile.name == wb_name))
-        if existing:
-            existing.file_data = file_data
-            existing.content_type = file.content_type
-            replaced = True
-        else:
-            session.add(
-                WorkbookFile(
-                    name=wb_name,
-                    file_data=file_data,
-                    content_type=file.content_type,
-                )
-            )
-        await session.commit()
-
-    workbooks[wb_name] = sheets
-    await clear_history_db(wb_name)
-    cache.clear()
-    status = index_workbook(wb_name, sheets, force_rebuild=True)
-
-    return {
-        "message": "Workbook uploaded and indexed",
-        "workbook": wb_name,
-        "replaced": replaced,
-        "sheets": list(sheets.keys()),
-        "total_rows": sum(len(df) for df in sheets.values()),
-        "vector_index": status["vector"],
-        "graph_index": status["graph"],
-    }
-
-
 @app.get("/api/workbooks")
-async def list_workbooks():
+async def list_workbooks(table_name: Optional[str] = None):
     """List workbooks stored in database."""
-    return {"workbooks": await list_workbook_names_db()}
+    try:
+        names = await list_workbook_names_db(table_name)
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    return {"table_name": normalize_table_name(table_name), "workbooks": names}
 
 
 @app.get("/api/workbooks/{workbook}/sheets")
-async def get_sheets(workbook: str):
+async def get_sheets(workbook: str, table_name: Optional[str] = None):
     """Get sheet names for a workbook stored in database."""
     wb_name = normalize_workbook_name(workbook)
-    if wb_name in workbooks:
-        return {"sheets": list(workbooks[wb_name].keys())}
+    source_table = normalize_table_name(table_name)
+    key = dataset_key(source_table, wb_name)
+    if key in workbooks:
+        return {"table_name": source_table, "sheets": list(workbooks[key].keys())}
 
-    record = await get_workbook_record(wb_name)
-    if not record:
-        return JSONResponse({"error": "Not found"}, status_code=404)
-
-    try:
-        sheets = load_workbook_bytes(wb_name, record.file_data)
-    except Exception as e:
-        return JSONResponse({"error": f"Failed to parse workbook: {e}"}, status_code=400)
-
-    return {"sheets": list(sheets.keys())}
+    sheets, error, _ = await ensure_workbook_loaded(wb_name, source_table)
+    if error:
+        return error
+    return {"table_name": source_table, "sheets": list(sheets.keys())}
 
 
 @app.post("/api/workbooks/{workbook}/select")
-async def select_workbook(workbook: str):
+async def select_workbook(workbook: str, table_name: Optional[str] = None):
     """Load workbook from database into memory and build indexes."""
     wb_name = normalize_workbook_name(workbook)
-    sheets, error = await ensure_workbook_loaded(wb_name)
+    source_table = normalize_table_name(table_name)
+    sheets, error, dataset_id = await ensure_workbook_loaded(wb_name, source_table)
     if error:
         return error
 
-    await clear_history_db(wb_name)
-    cache.clear()
-    status = index_workbook(wb_name, sheets)
+    status = index_workbook(dataset_id, sheets)
+    history = await get_recent_history(dataset_id, limit=MAX_HISTORY * 4)
 
     return {
         "message": "Loaded and indexed",
         "workbook": wb_name,
+        "table_name": source_table,
+        "dataset_id": dataset_id,
         "sheets": list(sheets.keys()),
         "total_rows": sum(len(df) for df in sheets.values()),
         "vector_index": status["vector"],
-        "graph_index": status["graph"]
+        "graph_index": status["graph"],
+        "history": history,
     }
 
 
@@ -1302,10 +1188,11 @@ async def select_workbook(workbook: str):
 async def chat(request: ChatRequest):
     """Main chat endpoint with deterministic + RAG + general routing."""
     workbook_name = normalize_workbook_name(request.workbook)
+    source_table = normalize_table_name(request.table_name)
     if not workbook_name:
         return JSONResponse({"error": "Workbook not provided"}, status_code=400)
 
-    sheets, error = await ensure_workbook_loaded(workbook_name)
+    sheets, error, dataset_id = await ensure_workbook_loaded(workbook_name, source_table)
     if error:
         return error
 
@@ -1313,38 +1200,93 @@ async def chat(request: ChatRequest):
     if not query:
         return {"response": "Please enter a question.", "source": "Validation"}
 
-    mode = classify_query(query, sheets)
+    route_steps: List[str] = []
+    semantic_query = apply_query_synonyms(query)
+    mode = classify_query(semantic_query, sheets)
+    intent = detect_query_intent(
+        semantic_query,
+        apply_query_synonyms=apply_query_synonyms,
+        is_summary_like_query=is_summary_like_query,
+        wants_explanation=wants_explanation,
+    )
+    route_steps.append(f"classify:{mode}")
+    route_steps.append(f"intent:{intent}")
     signature = workbook_signature(sheets)
-    key = cache_key(workbook_name, query, mode, signature)
-    if key in cache:
-        return {"response": cache[key], "source": "Cached"}
+    cache_id = cache_key(dataset_id, semantic_query, mode, signature)
+    if cache_id in cache:
+        route_steps.append("cache:hit")
+        log_route_decision(dataset_id, query, route_steps)
+        return {"response": cache[cache_id], "source": "Cached"}
 
     if mode == "general":
-        answer = await ask_llm_general(query, workbook=workbook_name)
-        set_cache(key, answer)
-        await remember_turn(workbook_name, query, answer)
+        route_steps.append("llm:general")
+        answer = await ask_llm_general(query, workbook=dataset_id)
+        set_cache(cache_id, answer)
+        await remember_turn(dataset_id, query, answer)
+        log_route_decision(dataset_id, query, route_steps)
         return {"response": answer, "source": f"AI ({OLLAMA_MODEL}) - General"}
 
-    # Deterministic data path first
-    deterministic_answer, deterministic_method = deterministic_data_answer(sheets, query)
+    # Deterministic exact-intent path first (lookup/aggregate/list only).
+    deterministic_answer: Optional[str] = None
+    deterministic_method: Optional[str] = None
+    if intent in {"lookup", "aggregate", "list"}:
+        deterministic_answer, deterministic_method = answer_exact_intent(
+            sheets,
+            semantic_query,
+            apply_query_synonyms=apply_query_synonyms,
+            is_summary_like_query=is_summary_like_query,
+            wants_explanation=wants_explanation,
+            find_sheet_mentions=find_sheet_mentions,
+            best_matching_column=best_matching_column,
+            parse_condition=parse_condition,
+            apply_condition=apply_condition,
+            normalize_key=normalize_key,
+        )
+        route_steps.append("deterministic_engine:exact")
+    else:
+        route_steps.append("deterministic_engine:skipped")
+
     if deterministic_answer:
-        set_cache(key, deterministic_answer)
-        await remember_turn(workbook_name, query, deterministic_answer)
-        return {"response": deterministic_answer, "source": deterministic_method}
+        if should_use_deterministic(query, deterministic_method):
+            route_steps.append(f"deterministic:{deterministic_method}")
+            set_cache(cache_id, deterministic_answer)
+            await remember_turn(dataset_id, query, deterministic_answer)
+            log_route_decision(dataset_id, query, route_steps)
+            return {"response": deterministic_answer, "source": deterministic_method}
+        route_steps.append(f"deterministic:deferred({deterministic_method})")
 
     # Build RAG context and ask LLM
-    context, methods = build_context(sheets, query, workbook_name)
+    route_steps.append("deterministic:none")
+    context, methods = build_context(sheets, semantic_query, dataset_id)
+    route_steps.append(f"context:{methods}")
     if methods == "SchemaOnly":
-        clarification = (
-            f"I could not find a high-confidence match for '{query}' in the selected workbook. "
-            "Try one of: 'What columns are available?', 'Unique values in <column>', "
-            "or 'What is <target column> for <key column> = <value>?'."
-        )
-        set_cache(key, clarification)
-        await remember_turn(workbook_name, query, clarification)
-        return {"response": clarification, "source": "SchemaOnlyFallback"}
+        rewritten = await rewrite_query_for_data(semantic_query, workbook=dataset_id)
+        if normalize_text(rewritten) != normalize_text(semantic_query):
+            route_steps.append(f"rewrite:{rewritten}")
+            deterministic_answer, deterministic_method = deterministic_data_answer(sheets, rewritten)
+            if deterministic_answer:
+                route_steps.append(f"deterministic_rewrite:{deterministic_method}")
+                set_cache(cache_id, deterministic_answer)
+                await remember_turn(dataset_id, query, deterministic_answer)
+                log_route_decision(dataset_id, query, route_steps)
+                return {"response": deterministic_answer, "source": f"{deterministic_method} (Rewritten)"}
 
-    answer = await ask_llm(context, query, workbook_name)
+            context, methods = build_context(sheets, rewritten, dataset_id)
+            route_steps.append(f"context_rewrite:{methods}")
+            semantic_query = rewritten
+
+        if methods == "SchemaOnly":
+            route_steps.append("llm:schema_fallback")
+            context = compact_schema_context(sheets)
+            answer = await ask_llm(context, semantic_query, dataset_id)
+            answer = polish_answer(answer, semantic_query)
+            set_cache(cache_id, answer)
+            await remember_turn(dataset_id, query, answer)
+            log_route_decision(dataset_id, query, route_steps)
+            return {"response": answer, "source": "LLMSchemaFallback"}
+
+    route_steps.append("llm:data")
+    answer = await ask_llm(context, semantic_query, dataset_id)
 
     # Fallback to general answer only when user likely asked knowledge question
     answer_lower = answer.lower() if answer else ""
@@ -1358,21 +1300,20 @@ async def chat(request: ChatRequest):
         or "i will assume" in answer_lower
         or "might return" in answer_lower
     )
-    is_data_query = query_mentions_schema(query, sheets) or is_explicit_data_request(query)
+    is_data_query = query_mentions_schema(semantic_query, sheets) or is_explicit_data_request(semantic_query)
     if low_confidence and is_data_query:
-        answer = (
-            "I could not produce a reliable data-grounded answer for that query. "
-            "Try: 'Show <column A> and <column B> for all <key column>' "
-            "or 'What is <target column> for <key column> = <value>?'."
-        )
-        methods = "LowConfidenceFallback"
+        route_steps.append("low_confidence:data_retry_schema")
+        answer = await ask_llm(compact_schema_context(sheets), semantic_query, dataset_id)
+        methods = "LowConfidenceSchemaRetry"
     if low_confidence and not is_data_query:
-        answer = await ask_llm_general(query, workbook=workbook_name)
+        route_steps.append("low_confidence:general")
+        answer = await ask_llm_general(query, workbook=dataset_id)
         methods = "GeneralFallback"
 
     answer = polish_answer(answer, query)
-    set_cache(key, answer)
-    await remember_turn(workbook_name, query, answer)
+    set_cache(cache_id, answer)
+    await remember_turn(dataset_id, query, answer)
+    log_route_decision(dataset_id, query, route_steps)
     return {"response": answer, "source": f"AI ({OLLAMA_MODEL}) + {methods}"}
 
 
@@ -1380,10 +1321,11 @@ async def chat(request: ChatRequest):
 async def chat_local(request: ChatRequest):
     """Local mode: deterministic data answering and lightweight retrieval."""
     workbook_name = normalize_workbook_name(request.workbook)
+    source_table = normalize_table_name(request.table_name)
     if not workbook_name:
         return JSONResponse({"error": "Workbook not provided"}, status_code=400)
 
-    sheets, error = await ensure_workbook_loaded(workbook_name)
+    sheets, error, dataset_id = await ensure_workbook_loaded(workbook_name, source_table)
     if error:
         return error
 
@@ -1395,7 +1337,7 @@ async def chat_local(request: ChatRequest):
     if deterministic_answer:
         return {"response": deterministic_answer, "source": f"Local ({deterministic_method})"}
 
-    context, methods = build_context(sheets, query, workbook_name)
+    context, methods = build_context(sheets, query, dataset_id)
     if context:
         lines = [line.strip() for line in context.split('\n') if line.strip() and ":" in line]
         if lines:
@@ -1405,10 +1347,10 @@ async def chat_local(request: ChatRequest):
 
 
 @app.get("/api/workbooks/{workbook}/analyze")
-async def analyze_workbook(workbook: str):
+async def analyze_workbook(workbook: str, table_name: Optional[str] = None):
     """Analyze workbook structure and relationships."""
     wb_name = normalize_workbook_name(workbook)
-    sheets, error = await ensure_workbook_loaded(wb_name)
+    sheets, error, _ = await ensure_workbook_loaded(wb_name, table_name)
     if error:
         return error
 
@@ -1448,12 +1390,16 @@ async def clear_cache():
 
 
 @app.delete("/api/workbooks/{workbook}/history")
-async def clear_workbook_history(workbook: str):
+async def clear_workbook_history(workbook: str, table_name: Optional[str] = None):
     """Clear conversation history for a workbook."""
     wb_name = normalize_workbook_name(workbook)
-    await clear_history_db(wb_name)
+    source_table = normalize_table_name(table_name)
+    _, error, dataset_id = await ensure_workbook_loaded(wb_name, source_table)
+    if error:
+        return error
+    await clear_history_db(dataset_id)
     cache.clear()
-    return {"message": "History cleared", "workbook": wb_name}
+    return {"message": "History cleared", "workbook": wb_name, "table_name": source_table}
 
 
 @app.get("/api/status")
@@ -1470,21 +1416,21 @@ async def get_status():
 
 
 @app.get("/api/workbooks/{workbook}/vector/stats")
-async def vector_stats(workbook: str):
+async def vector_stats(workbook: str, table_name: Optional[str] = None):
     """Get vector index stats for a workbook."""
     if not vector_store:
         return {"error": "Vector store not available"}
     wb_name = normalize_workbook_name(workbook)
-    return vector_store.get_stats(wb_name)
+    return vector_store.get_stats(dataset_key(normalize_table_name(table_name), wb_name))
 
 
 @app.get("/api/workbooks/{workbook}/graph/stats")
-async def graph_stats(workbook: str):
+async def graph_stats(workbook: str, table_name: Optional[str] = None):
     """Get graph index stats for a workbook."""
     if not graph_rag:
         return {"error": "Graph RAG not available"}
     wb_name = normalize_workbook_name(workbook)
-    return graph_rag.get_graph_stats(wb_name)
+    return graph_rag.get_graph_stats(dataset_key(normalize_table_name(table_name), wb_name))
 
 
 @app.get("/")
@@ -1508,6 +1454,7 @@ async def static(path: str):
 
 print(f"✓ DataMind v3.2")
 print("  Workbook source: PostgreSQL")
+print(f"  Default file source table: {DEFAULT_FILE_SOURCE_TABLE}")
 print(f"  Model: {OLLAMA_MODEL}")
 print(f"  Vector Store: {'✓' if vector_store else '✗'}")
 print(f"  Graph RAG: {'✓' if graph_rag else '✗'}")
@@ -1515,3 +1462,6 @@ print(f"  Graph RAG: {'✓' if graph_rag else '✗'}")
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000)
+
+
+
