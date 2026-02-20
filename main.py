@@ -10,6 +10,8 @@ import re
 import hashlib
 import os
 import io
+import asyncio
+import time
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, FileResponse
@@ -19,12 +21,16 @@ from pathlib import Path
 from typing import Optional, Dict, List, Any, Tuple
 from dotenv import load_dotenv
 from sqlalchemy import select, delete, text
+try:
+    from openai import AzureOpenAI
+except ImportError:
+    AzureOpenAI = None
 
 from db import SessionLocal, engine, Base
 from models import ChatMessage
 
 # Import RAG modules
-from vector_store import VectorStore, get_vector_store
+from vector_store import get_vector_store
 from graph_rag_utils import GraphRAGManager, format_graph_context
 from exact_engine import detect_query_intent, answer_exact_intent
 
@@ -36,9 +42,13 @@ load_dotenv()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    global startup_warmup_task, schema_watch_task
+    startup_warmup_task = asyncio.create_task(startup_schema_warmup())
+    schema_watch_task = asyncio.create_task(schema_change_watcher())
     yield
+    for task in (startup_warmup_task, schema_watch_task):
+        if task and not task.done():
+            task.cancel()
 
 
 app = FastAPI(title="DataMind", version="3.1.0", lifespan=lifespan)
@@ -54,13 +64,48 @@ app.add_middleware(
 # CONFIGURATION
 # ═══════════════════════════════════════════════════════════════════════════════
 
-# Use small model that fits in limited RAM (6GB available)
-# Options: llama3.2:1b (1.3GB), qwen2.5:1.5b (1.5GB), phi3:mini (2.3GB)
+# LLM provider configuration
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "azure_openai").strip().lower()
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:1b")
+AZURE_OPENAI_ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT", "").strip()
+AZURE_OPENAI_API_KEY = os.getenv("AZURE_OPENAI_API_KEY", "").strip()
+AZURE_OPENAI_API_DEPLOYMENT_NAME = os.getenv("AZURE_OPENAI_API_DEPLOYMENT_NAME", "").strip()
+AZURE_OPENAI_API_VERSION = os.getenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview").strip()
+LLM_MODEL = (
+    AZURE_OPENAI_API_DEPLOYMENT_NAME
+    if LLM_PROVIDER == "azure_openai"
+    else OLLAMA_MODEL
+)
+AZURE_LENGTH_RETRY_MULTIPLIER = float(os.getenv("AZURE_LENGTH_RETRY_MULTIPLIER", "2.0"))
+AZURE_LENGTH_RETRY_MAX_TOKENS = int(os.getenv("AZURE_LENGTH_RETRY_MAX_TOKENS", "2200"))
 MAX_HISTORY = 5
 CACHE_SIZE = 100
 VECTOR_MIN_SCORE = float(os.getenv("VECTOR_MIN_SCORE", "0.55"))
 GRAPH_MIN_SCORE = float(os.getenv("GRAPH_MIN_SCORE", "0.65"))
+DATA_NUM_PREDICT = int(os.getenv("DATA_NUM_PREDICT", "260"))
+DATA_NUM_PREDICT_LARGE = int(os.getenv("DATA_NUM_PREDICT_LARGE", "900"))
+GENERAL_NUM_PREDICT = int(os.getenv("GENERAL_NUM_PREDICT", "180"))
+MAX_LLM_HISTORY_TURNS = int(os.getenv("MAX_LLM_HISTORY_TURNS", "3"))
+MAX_LLM_HISTORY_MSG_CHARS = int(os.getenv("MAX_LLM_HISTORY_MSG_CHARS", "700"))
+MAX_LLM_CONTEXT_CHARS = int(os.getenv("MAX_LLM_CONTEXT_CHARS", "4500"))
+MAX_LLM_RETRY_CONTEXT_CHARS = int(os.getenv("MAX_LLM_RETRY_CONTEXT_CHARS", "1800"))
+VECTOR_TOP_K = int(os.getenv("VECTOR_TOP_K", "4"))
+GRAPH_TOP_K = int(os.getenv("GRAPH_TOP_K", "2"))
+VECTOR_SNIPPET_CHARS = int(os.getenv("VECTOR_SNIPPET_CHARS", "220"))
+GRAPH_CONTEXT_CHARS = int(os.getenv("GRAPH_CONTEXT_CHARS", "520"))
+POSTPROCESS_MAX_LINES = int(os.getenv("POSTPROCESS_MAX_LINES", "30"))
+POSTPROCESS_MAX_CHARS = int(os.getenv("POSTPROCESS_MAX_CHARS", "2500"))
+POSTPROCESS_LIST_MAX_LINES = int(os.getenv("POSTPROCESS_LIST_MAX_LINES", "220"))
+POSTPROCESS_LIST_MAX_CHARS = int(os.getenv("POSTPROCESS_LIST_MAX_CHARS", "24000"))
+GLOBAL_DATASET_REFRESH_SECONDS = int(os.getenv("GLOBAL_DATASET_REFRESH_SECONDS", "120"))
+GLOBAL_RANK_CACHE_TTL_SECONDS = int(os.getenv("GLOBAL_RANK_CACHE_TTL_SECONDS", "90"))
+GLOBAL_RANK_SCAN_LIMIT = int(os.getenv("GLOBAL_RANK_SCAN_LIMIT", "18"))
+GLOBAL_QUERY_DATASETS = int(os.getenv("GLOBAL_QUERY_DATASETS", "8"))
+GLOBAL_EXACT_MAX_DATASETS = int(os.getenv("GLOBAL_EXACT_MAX_DATASETS", "6"))
+GLOBAL_EXACT_SAMPLE_ROWS = int(os.getenv("GLOBAL_EXACT_SAMPLE_ROWS", "3"))
+GLOBAL_EXACT_TOP_VALUES = int(os.getenv("GLOBAL_EXACT_TOP_VALUES", "6"))
+GLOBAL_EXACT_MAX_LINES = int(os.getenv("GLOBAL_EXACT_MAX_LINES", "24"))
+AUTO_SCHEMA_WATCH_SECONDS = int(os.getenv("AUTO_SCHEMA_WATCH_SECONDS", "120"))
 DEFAULT_FILE_SOURCE_TABLE = os.getenv("FILE_SOURCE_TABLE", "workbook_files")
 DB_SCHEMA = os.getenv("SCHEMA", "clinical_lilly")
 
@@ -71,6 +116,22 @@ DB_SCHEMA = os.getenv("SCHEMA", "clinical_lilly")
 workbooks: Dict[str, Dict[str, pd.DataFrame]] = {}
 cache: Dict[str, str] = {}
 table_file_columns: Dict[str, Tuple[str, str]] = {}
+indexed_signatures: Dict[str, str] = {}
+indexing_tasks: Dict[str, asyncio.Task] = {}
+startup_warmup_task: Optional[asyncio.Task] = None
+schema_watch_task: Optional[asyncio.Task] = None
+global_dataset_ids_cache: List[str] = []
+global_dataset_cache_ts: float = 0.0
+global_dataset_refresh_task: Optional[asyncio.Task] = None
+global_rank_cache: Dict[str, Tuple[float, List[str]]] = {}
+reindex_task: Optional[asyncio.Task] = None
+reindex_state: Dict[str, Any] = {
+    "running": False,
+    "completed": False,
+    "processed": 0,
+    "total": 0,
+    "errors": [],
+}
 
 # Batch storage: batch_id -> {doc_name -> {sheet_name -> DataFrame}}
 batches: Dict[str, Dict[str, Dict[str, pd.DataFrame]]] = {}
@@ -100,7 +161,7 @@ except Exception as e:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class ChatRequest(BaseModel):
-    workbook: str
+    workbook: Optional[str] = "__all__"
     message: str
     sheet: Optional[str] = None
     table_name: Optional[str] = None
@@ -174,6 +235,24 @@ async def list_table_columns(table_name: str) -> List[str]:
         return [row[0] for row in result.all()]
 
 
+async def list_schema_tables() -> List[str]:
+    """List all base tables in configured schema."""
+    async with SessionLocal() as session:
+        result = await session.execute(
+            text(
+                """
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = :schema_name
+                  AND table_type = 'BASE TABLE'
+                ORDER BY table_name
+                """
+            ),
+            {"schema_name": DB_SCHEMA},
+        )
+        return [row[0] for row in result.all()]
+
+
 async def resolve_file_columns(table_name: str) -> Tuple[str, str]:
     """Resolve name/file_data columns for a source table."""
     if table_name in table_file_columns:
@@ -231,12 +310,17 @@ async def get_workbook_record_from_table(
 
 async def load_relational_table_sheets(table_name: str) -> Dict[str, pd.DataFrame]:
     """Load a regular SQL table as one dataframe sheet."""
-    if not await table_exists(table_name):
+    columns = await list_table_columns(table_name)
+    if not columns:
         raise ValueError(f"Table '{table_name}' not found in schema '{DB_SCHEMA}'")
     sql = text(f'SELECT * FROM "{DB_SCHEMA}"."{table_name}"')
     async with SessionLocal() as session:
         rows = (await session.execute(sql)).mappings().all()
-    df = pd.DataFrame([dict(r) for r in rows]) if rows else pd.DataFrame()
+    if rows:
+        df = pd.DataFrame([dict(r) for r in rows])
+    else:
+        # Preserve schema for empty tables so graph/schema features still work.
+        df = pd.DataFrame(columns=columns)
     return {table_name: df}
 
 
@@ -338,6 +422,7 @@ QUERY_SYNONYMS: Dict[str, str] = {
     "workbook": "dataset",
     "sheet": "table",
     "about": "summary",
+    "mean percentage": "outcome value",
 }
 
 
@@ -347,6 +432,36 @@ def normalize_key(text: str) -> str:
 
 def normalize_text(text: str) -> str:
     return re.sub(r'\s+', ' ', re.sub(r'[^a-z0-9]+', ' ', str(text).lower())).strip()
+
+
+def is_missing_cell(value: Any) -> bool:
+    """Safe NA check for scalar and JSON-like cell values."""
+    if value is None:
+        return True
+    try:
+        missing = pd.isna(value)
+        try:
+            return bool(missing)
+        except Exception:
+            return False
+    except Exception:
+        return False
+
+
+def normalize_cell_text(value: Any) -> str:
+    """Normalize any cell value to text for robust categorical ops."""
+    if is_missing_cell(value):
+        return ""
+    return str(value).strip()
+
+
+def normalized_non_empty_text_series(series: pd.Series) -> pd.Series:
+    """Return normalized non-empty text values from a series."""
+    if series is None or series.empty:
+        return pd.Series(dtype="object")
+    normalized = series.map(normalize_cell_text)
+    normalized = normalized[normalized != ""]
+    return normalized
 
 
 def apply_query_synonyms(text: str) -> str:
@@ -456,6 +571,19 @@ def wants_explanation(query: str) -> bool:
     )
 
 
+def wants_large_output(query: str) -> bool:
+    """Whether user likely expects a long/full list style response."""
+    q = normalize_text(query)
+    if not q:
+        return False
+    return bool(
+        re.search(
+            r"\b(list|all|every|complete|full|entire|show all|give all|include all|not truncated)\b",
+            q,
+        )
+    )
+
+
 def should_use_deterministic(query: str, method: Optional[str]) -> bool:
     """
     Decide whether a deterministic result should be returned directly.
@@ -501,7 +629,7 @@ def should_use_deterministic(query: str, method: Optional[str]) -> bool:
 
 
 
-def polish_answer(answer: str, query: str, max_lines: int = 30) -> str:
+def polish_answer(answer: str, query: str, max_lines: int = POSTPROCESS_MAX_LINES) -> str:
     """Trim boilerplate and keep responses concise unless explanation is requested."""
     text = clean(answer)
     if not text:
@@ -543,13 +671,20 @@ def polish_answer(answer: str, query: str, max_lines: int = 30) -> str:
     if not filtered:
         filtered = raw_lines[:]
 
-    # Keep direct answers compact for data retrieval style queries.
-    if not explanation_mode:
-        filtered = filtered[:max_lines]
-        compact = "\n".join(filtered)
-        return compact[:2500].strip()
+    long_output_mode = wants_large_output(query)
 
-    return "\n".join(filtered[: max_lines + 10]).strip()
+    # Keep direct answers compact for short responses, but allow long list outputs.
+    if not explanation_mode:
+        line_limit = POSTPROCESS_LIST_MAX_LINES if long_output_mode else max_lines
+        char_limit = POSTPROCESS_LIST_MAX_CHARS if long_output_mode else POSTPROCESS_MAX_CHARS
+        filtered = filtered[:line_limit]
+        compact = "\n".join(filtered)
+        return compact[:char_limit].strip()
+
+    expl_line_limit = POSTPROCESS_LIST_MAX_LINES if long_output_mode else (max_lines + 10)
+    expl_char_limit = POSTPROCESS_LIST_MAX_CHARS if long_output_mode else max(POSTPROCESS_MAX_CHARS, 6000)
+    verbose = "\n".join(filtered[:expl_line_limit]).strip()
+    return verbose[:expl_char_limit].strip()
 
 
 def workbook_signature(sheets: Dict[str, pd.DataFrame]) -> str:
@@ -803,6 +938,179 @@ async def clear_history_db(workbook: str) -> None:
         await session.commit()
 
 
+def llm_source_label() -> str:
+    return LLM_MODEL or ("azure_openai" if LLM_PROVIDER == "azure_openai" else "ollama")
+
+
+_azure_client: Optional[AzureOpenAI] = None
+AZURE_REASONING_MIN_TOKENS = int(os.getenv("AZURE_REASONING_MIN_TOKENS", "700"))
+
+
+def get_azure_client() -> AzureOpenAI:
+    """Create (or reuse) Azure OpenAI client from environment config."""
+    global _azure_client
+    if _azure_client is not None:
+        return _azure_client
+    if AzureOpenAI is None:
+        raise RuntimeError("openai package is not installed. Add 'openai' to requirements.")
+    if not AZURE_OPENAI_ENDPOINT or not AZURE_OPENAI_API_KEY or not AZURE_OPENAI_API_DEPLOYMENT_NAME:
+        raise RuntimeError(
+            "Azure OpenAI is not configured. Set AZURE_OPENAI_ENDPOINT, "
+            "AZURE_OPENAI_API_KEY, and AZURE_OPENAI_API_DEPLOYMENT_NAME in .env."
+        )
+    _azure_client = AzureOpenAI(
+        api_key=AZURE_OPENAI_API_KEY,
+        azure_endpoint=AZURE_OPENAI_ENDPOINT,
+        api_version=AZURE_OPENAI_API_VERSION,
+    )
+    return _azure_client
+
+
+def _extract_chat_completion_text(response: Any) -> str:
+    """Best-effort extraction for different SDK/model response shapes."""
+    choices = getattr(response, "choices", None) or []
+    if not choices:
+        return ""
+    message = getattr(choices[0], "message", None)
+    if message is None:
+        return ""
+
+    content = getattr(message, "content", None)
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: List[str] = []
+        for part in content:
+            if isinstance(part, str):
+                if part.strip():
+                    parts.append(part)
+                continue
+            if isinstance(part, dict):
+                txt = part.get("text") or part.get("content")
+                if txt:
+                    parts.append(str(txt))
+                continue
+            txt = getattr(part, "text", None) or getattr(part, "content", None)
+            if txt:
+                parts.append(str(txt))
+        joined = "".join(parts).strip()
+        if joined:
+            return joined
+
+    refusal = getattr(message, "refusal", None)
+    if refusal:
+        return str(refusal).strip()
+    output_text = getattr(response, "output_text", None)
+    if output_text:
+        return str(output_text).strip()
+    return ""
+
+
+def _is_reasoning_deployment(name: str) -> bool:
+    n = (name or "").strip().lower()
+    return n.startswith("o1") or n.startswith("o3")
+
+
+def _chat_azure(messages: List[Dict[str, str]], temperature: float, max_tokens: int) -> str:
+    client = get_azure_client()
+    requested_tokens = max_tokens
+    if _is_reasoning_deployment(AZURE_OPENAI_API_DEPLOYMENT_NAME):
+        requested_tokens = max(requested_tokens, AZURE_REASONING_MIN_TOKENS)
+    base_kwargs: Dict[str, Any] = {
+        "model": AZURE_OPENAI_API_DEPLOYMENT_NAME,
+        "messages": messages,
+        "temperature": temperature,
+        "max_completion_tokens": requested_tokens,
+    }
+
+    def call_with_compat(kwargs: Dict[str, Any]) -> Any:
+        request_kwargs = dict(kwargs)
+        for _ in range(3):
+            try:
+                return client.chat.completions.create(**request_kwargs)
+            except Exception as e:
+                msg = str(e).lower()
+                changed = False
+
+                # Some Azure/OpenAI models reject temperature.
+                if (
+                    "temperature" in request_kwargs
+                    and "temperature" in msg
+                    and ("not supported" in msg or "unsupported" in msg)
+                ):
+                    request_kwargs.pop("temperature", None)
+                    changed = True
+
+                # Never fall back to max_tokens; if max_completion_tokens is unsupported, retry uncapped.
+                if (
+                    "max_completion_tokens" in request_kwargs
+                    and "max_completion_tokens" in msg
+                    and (
+                        "unexpected keyword" in msg
+                        or "unknown parameter" in msg
+                        or "not supported" in msg
+                        or "unsupported" in msg
+                    )
+                ):
+                    request_kwargs.pop("max_completion_tokens", None)
+                    changed = True
+
+                if not changed:
+                    raise
+        return client.chat.completions.create(**request_kwargs)
+
+    response = call_with_compat(base_kwargs)
+    text = _extract_chat_completion_text(response)
+    if text:
+        return text
+    finish_reason = ""
+    try:
+        finish_reason = str(getattr(response.choices[0], "finish_reason", "")).lower()
+    except Exception:
+        finish_reason = ""
+    if finish_reason == "length":
+        retry_messages = list(messages) + [
+            {
+                "role": "system",
+                "content": "Return only the final answer in under 8 concise lines. Do not include analysis preface.",
+            }
+        ]
+        retry_kwargs = dict(base_kwargs)
+        retry_kwargs["messages"] = retry_messages
+        if "max_completion_tokens" in retry_kwargs:
+            current = int(retry_kwargs["max_completion_tokens"])
+            bumped = int(max(current + 1, current * AZURE_LENGTH_RETRY_MULTIPLIER))
+            retry_kwargs["max_completion_tokens"] = min(bumped, AZURE_LENGTH_RETRY_MAX_TOKENS)
+        retry_response = call_with_compat(retry_kwargs)
+        retry_text = _extract_chat_completion_text(retry_response)
+        if retry_text:
+            return retry_text
+        return (
+            "The model exhausted completion tokens before producing visible text. "
+            "Please retry with a more specific question."
+        )
+    return "The configured model returned no text output. Please retry or switch deployment/model settings."
+
+
+def _chat_ollama(messages: List[Dict[str, str]], temperature: float, num_predict: int) -> str:
+    response = ollama.chat(
+        model=OLLAMA_MODEL,
+        messages=messages,
+        options={
+            "num_predict": num_predict,
+            "temperature": temperature,
+        },
+    )
+    return response["message"]["content"].strip()
+
+
+async def call_llm(messages: List[Dict[str, str]], *, temperature: float, max_tokens: int) -> str:
+    """Route chat completion through configured LLM provider."""
+    if LLM_PROVIDER == "azure_openai":
+        return await asyncio.to_thread(_chat_azure, messages, temperature, max_tokens)
+    return await asyncio.to_thread(_chat_ollama, messages, temperature, max_tokens)
+
+
 async def ask_llm_general(question: str, workbook: Optional[str] = None) -> str:
     """Call LLM for general conversation and knowledge questions."""
     try:
@@ -820,15 +1128,11 @@ async def ask_llm_general(question: str, workbook: Optional[str] = None) -> str:
             messages.extend(await get_recent_history(workbook, MAX_HISTORY * 2))
         messages.append({"role": "user", "content": question})
 
-        response = ollama.chat(
-            model=OLLAMA_MODEL,
-            messages=messages,
-            options={
-                "num_predict": 250,
-                "temperature": 0.4,
-            },
+        return await call_llm(
+            messages,
+            temperature=0.4,
+            max_tokens=GENERAL_NUM_PREDICT,
         )
-        return response["message"]["content"].strip()
     except Exception as e:
         return f"Hello! I'm here to help. Error connecting to LLM: {e}"
 
@@ -851,15 +1155,13 @@ async def rewrite_query_for_data(question: str, workbook: Optional[str] = None) 
             if history:
                 messages[1:1] = history
 
-        response = ollama.chat(
-            model=OLLAMA_MODEL,
-            messages=messages,
-            options={
-                "num_predict": 60,
-                "temperature": 0.1,
-            },
+        rewritten = clean(
+            await call_llm(
+                messages,
+                temperature=0.1,
+                max_tokens=60,
+            )
         )
-        rewritten = clean(response["message"]["content"])
         return rewritten or question
     except Exception:
         return question
@@ -937,12 +1239,13 @@ def build_context(sheets: Dict[str, pd.DataFrame], query: str, workbook_name: st
             sheet_name, col_name = column_match
             series = sheets[sheet_name][col_name]
             non_null = int(series.notna().sum())
-            unique_count = int(series.nunique(dropna=True))
+            normalized_series = normalized_non_empty_text_series(series)
+            unique_count = int(normalized_series.nunique(dropna=True))
             methods.append("ColumnMeta")
             ctx.append(f"--- Column metadata for '{col_name}' in '{sheet_name}' ---")
             ctx.append(f"Non-null count: {non_null}")
             ctx.append(f"Unique count: {unique_count}")
-            top_values = series.dropna().astype(str).str.strip().value_counts().head(10)
+            top_values = normalized_series.value_counts().head(10)
             if not top_values.empty:
                 rendered = ", ".join(f"{idx} ({count})" for idx, count in top_values.items())
                 ctx.append("Top values: " + rendered)
@@ -1041,31 +1344,77 @@ async def ask_llm(context: str, question: str, workbook: str) -> str:
     """Call LLM for data questions with retrieved context and conversation memory."""
     try:
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-        messages.extend(await get_recent_history(workbook, MAX_HISTORY * 2))
-        messages.append({"role": "user", "content": f"WORKBOOK DATA CONTEXT:\n{context}\n\nQuestion: {question}"})
+        history = await get_recent_history(workbook, MAX_HISTORY * 2)
+        for turn in history[-MAX_LLM_HISTORY_TURNS:]:
+            role = str(turn.get("role", "")).strip().lower()
+            if role not in {"user", "assistant", "system"}:
+                continue
+            content = clean(turn.get("content", ""))[:MAX_LLM_HISTORY_MSG_CHARS]
+            if content:
+                messages.append({"role": role, "content": content})
 
-        response = ollama.chat(
-            model=OLLAMA_MODEL,
-            messages=messages,
-            options={
-                "num_predict": 500,
-                "temperature": 0.1,
-            },
+        context_text = clean(context)[:MAX_LLM_CONTEXT_CHARS]
+        messages.append({"role": "user", "content": f"WORKBOOK DATA CONTEXT:\n{context_text}\n\nQuestion: {question}"})
+        num_predict = DATA_NUM_PREDICT_LARGE if wants_large_output(question) else DATA_NUM_PREDICT
+
+        answer = await call_llm(
+            messages,
+            temperature=0.1,
+            max_tokens=num_predict,
         )
-        return response["message"]["content"].strip()
+        low = clean(answer).lower()
+        exhausted = "exhausted completion tokens" in low or "hit its completion-token limit" in low
+        no_output = "returned no text output" in low
+        if exhausted or no_output:
+            retry_context = context_text[:MAX_LLM_RETRY_CONTEXT_CHARS]
+            retry_messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are DataMind. Return only the final answer. "
+                        "Keep it concise, factual, and directly tied to the dataset context."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"CONTEXT:\n{retry_context}\n\n"
+                        f"QUESTION: {question}\n\n"
+                        "Respond in at most 8 lines."
+                    ),
+                },
+            ]
+            retry_answer = await call_llm(
+                retry_messages,
+                temperature=0.0,
+                max_tokens=max(num_predict, 300),
+            )
+            if clean(retry_answer):
+                return retry_answer
+        return answer
     except Exception as e:
         return f"Error: {e}"
 
 
-def index_workbook(workbook: str, sheets: Dict[str, pd.DataFrame], force_rebuild: bool = False) -> Dict[str, str]:
+def index_workbook(
+    workbook: str,
+    sheets: Dict[str, pd.DataFrame],
+    force_rebuild: bool = False,
+    include_graph: bool = True,
+) -> Dict[str, str]:
     """Build all retrieval artifacts for a workbook."""
-    status = {"vector": "not available", "graph": "not available"}
+    status = {"vector": "not available", "graph": "skipped"}
 
     if vector_store:
         try:
             result = vector_store.build_index(workbook, sheets, force_rebuild=force_rebuild)
             if isinstance(result, dict) and result.get("error"):
-                status["vector"] = f"error: {result['error']}"
+                err = str(result["error"]).strip()
+                # Empty tables are valid in schema-wide indexing; avoid treating as hard failures.
+                if err.lower() == "no data to index":
+                    status["vector"] = "indexed-empty (0 chunks)"
+                else:
+                    status["vector"] = f"error: {err}"
             elif isinstance(result, dict) and result.get("message") == "Index already exists":
                 status["vector"] = f"already indexed ({result.get('chunks', 0)} chunks)"
             else:
@@ -1073,7 +1422,7 @@ def index_workbook(workbook: str, sheets: Dict[str, pd.DataFrame], force_rebuild
         except Exception as e:
             status["vector"] = f"error: {e}"
 
-    if graph_rag:
+    if graph_rag and include_graph:
         try:
             graph_rag.build_graph(workbook, sheets, force_rebuild=force_rebuild)
             stats = graph_rag.get_graph_stats(workbook)
@@ -1084,8 +1433,54 @@ def index_workbook(workbook: str, sheets: Dict[str, pd.DataFrame], force_rebuild
     return status
 
 
+async def _run_index_build(
+    dataset_id: str,
+    sheets: Dict[str, pd.DataFrame],
+    signature: str,
+    force_rebuild: bool = False,
+) -> None:
+    try:
+        status = await asyncio.to_thread(
+            index_workbook,
+            dataset_id,
+            sheets,
+            force_rebuild,
+            True,
+        )
+        vector_status = str(status.get("vector", "")).lower() if isinstance(status, dict) else ""
+        graph_status = str(status.get("graph", "")).lower() if isinstance(status, dict) else ""
+        has_error = ("error:" in vector_status) or ("error:" in graph_status)
+        if has_error:
+            print(f"Index build reported errors for {dataset_id}: {status}")
+        else:
+            indexed_signatures[dataset_id] = signature
+    except Exception as e:
+        print(f"Index build failed for {dataset_id}: {e}")
+    finally:
+        indexing_tasks.pop(dataset_id, None)
+
+
+def schedule_index_build(
+    dataset_id: str,
+    sheets: Dict[str, pd.DataFrame],
+    force_rebuild: bool = False,
+) -> None:
+    """Build vector/graph index in background and skip unchanged datasets."""
+    signature = workbook_signature(sheets)
+    if not force_rebuild and indexed_signatures.get(dataset_id) == signature:
+        return
+    task = indexing_tasks.get(dataset_id)
+    if task and not task.done():
+        return
+    indexing_tasks[dataset_id] = asyncio.create_task(
+        _run_index_build(dataset_id, sheets, signature, force_rebuild)
+    )
+
+
 async def ensure_workbook_loaded(
-    workbook: str, table_name: Optional[str] = None
+    workbook: str,
+    table_name: Optional[str] = None,
+    force_refresh: bool = False,
 ) -> Tuple[Optional[Dict[str, pd.DataFrame]], Optional[JSONResponse], Optional[str]]:
     """Auto-load either workbook bytes from file table or rows from SQL table."""
     wb_name = normalize_workbook_name(workbook)
@@ -1097,8 +1492,13 @@ async def ensure_workbook_loaded(
     if not is_valid_identifier(source_table):
         return None, JSONResponse({"error": "Invalid table_name"}, status_code=400), None
 
-    if key in workbooks:
+    rel_key_hint = dataset_key(wb_name, wb_name)
+    if not force_refresh and key in workbooks:
+        schedule_index_build(key, workbooks[key])
         return workbooks[key], None, key
+    if not force_refresh and rel_key_hint in workbooks:
+        schedule_index_build(rel_key_hint, workbooks[rel_key_hint])
+        return workbooks[rel_key_hint], None, rel_key_hint
 
     # Mode 1: file-table row with workbook bytes
     try:
@@ -1106,7 +1506,7 @@ async def ensure_workbook_loaded(
         if record:
             sheets = load_workbook_bytes(wb_name, record["file_data"])
             workbooks[key] = sheets
-            index_workbook(key, sheets)
+            schedule_index_build(key, sheets)
             return workbooks[key], None, key
     except Exception:
         pass
@@ -1120,8 +1520,374 @@ async def ensure_workbook_loaded(
 
     rel_key = dataset_key(relational_table, relational_table)
     workbooks[rel_key] = sheets
-    index_workbook(rel_key, sheets)
+    schedule_index_build(rel_key, sheets)
     return workbooks[rel_key], None, rel_key
+
+
+async def ensure_all_schema_datasets_loaded(force_refresh: bool = False) -> List[str]:
+    """Load all schema tables lazily and return dataset ids."""
+    dataset_ids: List[str] = []
+    try:
+        table_names = await list_schema_tables()
+    except Exception as e:
+        print(f"Schema table listing failed: {e}")
+        return dataset_ids
+
+    for table_name in table_names:
+        sheets, error, dataset_id = await ensure_workbook_loaded(
+            table_name,
+            None,
+            force_refresh=force_refresh,
+        )
+        if error or not sheets or not dataset_id:
+            continue
+        dataset_ids.append(dataset_id)
+    return dataset_ids
+
+
+async def _refresh_global_dataset_cache(force_refresh: bool = False) -> None:
+    """Refresh loaded dataset list and reset rank cache."""
+    global global_dataset_ids_cache, global_dataset_cache_ts, global_dataset_refresh_task, global_rank_cache
+    try:
+        dataset_ids = await ensure_all_schema_datasets_loaded(force_refresh=force_refresh)
+        global_dataset_ids_cache = dataset_ids
+        global_dataset_cache_ts = time.time()
+        global_rank_cache.clear()
+    finally:
+        global_dataset_refresh_task = None
+
+
+async def get_global_dataset_ids_cached() -> List[str]:
+    """Fast dataset list path for chat requests."""
+    global global_dataset_refresh_task
+    now = time.time()
+    age = now - global_dataset_cache_ts
+    if global_dataset_ids_cache and age <= GLOBAL_DATASET_REFRESH_SECONDS:
+        return global_dataset_ids_cache
+    if not global_dataset_ids_cache:
+        await _refresh_global_dataset_cache(force_refresh=False)
+        return global_dataset_ids_cache
+    if not global_dataset_refresh_task or global_dataset_refresh_task.done():
+        global_dataset_refresh_task = asyncio.create_task(
+            _refresh_global_dataset_cache(force_refresh=False)
+        )
+    return global_dataset_ids_cache
+
+
+def should_use_graph_rag(query: str) -> bool:
+    q = normalize_text(query)
+    if not q:
+        return False
+    if re.search(r"\b(id|value|count|sum|mean|average|min|max|column|columns|schema)\b", q):
+        return False
+    return bool(re.search(r"\b(relationship|related|relation|connect|path|link|dependency)\b", q))
+
+
+def _extract_relative_threshold(query: str) -> Optional[Tuple[str, float]]:
+    """Parse natural-language numeric thresholds (e.g., below 30, above 0.5)."""
+    q = normalize_text(query)
+    patterns = [
+        (r"\b(below|under|less than|lower than)\s+(-?\d+(?:\.\d+)?)\b", "<"),
+        (r"\b(at most|up to|no more than)\s+(-?\d+(?:\.\d+)?)\b", "<="),
+        (r"\b(above|over|greater than|more than|higher than)\s+(-?\d+(?:\.\d+)?)\b", ">"),
+        (r"\b(at least|no less than|minimum of)\s+(-?\d+(?:\.\d+)?)\b", ">="),
+    ]
+    for pattern, op in patterns:
+        m = re.search(pattern, q)
+        if not m:
+            continue
+        try:
+            return op, float(m.group(2))
+        except Exception:
+            continue
+    return None
+
+
+def _select_preview_columns(df: pd.DataFrame, target_col: str, max_cols: int = 6) -> List[str]:
+    """Prioritize identifier and target fields for exact evidence previews."""
+    cols = [str(c) for c in df.columns]
+    preferred_tokens = ("id", "study", "trial", "ref", "name", "arm", "outcome", "value")
+    selected: List[str] = []
+
+    for c in cols:
+        low = c.lower()
+        if any(tok in low for tok in preferred_tokens):
+            selected.append(c)
+    if target_col not in selected and target_col in cols:
+        selected.append(target_col)
+    if not selected:
+        selected = cols[:max_cols]
+    # De-duplicate while preserving order.
+    seen = set()
+    ordered = []
+    for c in selected:
+        if c in seen:
+            continue
+        seen.add(c)
+        ordered.append(c)
+    return ordered[:max_cols]
+
+
+def _build_exact_global_evidence(ranked_ids: List[str], query: str) -> List[str]:
+    """Build deterministic column/row evidence across top-ranked datasets."""
+    lines: List[str] = []
+    threshold = _extract_relative_threshold(query)
+    normalized_q = normalize_text(query)
+    expanded_query = query
+    if "mean percentage" in normalized_q or "outcome value" in normalized_q:
+        expanded_query = f"{query} outcome_value mean_percentage response_rate"
+
+    stop_words = {
+        "list", "show", "give", "provide", "about", "with", "that", "this", "from", "across",
+        "all", "the", "has", "have", "for", "data", "dataset", "table", "file", "value", "values",
+    }
+    query_tokens = [t for t in normalize_text(query).split() if len(t) >= 4 and t not in stop_words]
+
+    for ds in ranked_ids[:GLOBAL_EXACT_MAX_DATASETS]:
+        sheets = workbooks.get(ds) or {}
+        if not sheets:
+            continue
+        col_match = best_matching_column(expanded_query, sheets)
+        if not col_match:
+            continue
+
+        sheet_name, col_name = col_match
+        df = sheets.get(sheet_name)
+        if df is None or df.empty or col_name not in df.columns:
+            continue
+
+        if threshold:
+            op, value = threshold
+            try:
+                mask = apply_condition(df, col_name, op, str(value))
+                matched = df[mask].head(GLOBAL_EXACT_SAMPLE_ROWS)
+            except Exception:
+                matched = pd.DataFrame()
+            if not matched.empty:
+                lines.append(
+                    f"[dataset={ds}] exact filter on {sheet_name}.{col_name} ({op} {value:g}) -> {int(mask.sum())} rows"
+                )
+                preview_cols = _select_preview_columns(df, col_name)
+                for _, row in matched.iterrows():
+                    rendered: List[str] = []
+                    for c in preview_cols:
+                        val = normalize_cell_text(row.get(c))
+                        if val:
+                            rendered.append(f"{c}: {val}")
+                    if rendered:
+                        lines.append(" | ".join(rendered))
+                if len(lines) >= GLOBAL_EXACT_MAX_LINES:
+                    break
+                continue
+
+        # Text match fallback on matched column.
+        try:
+            text_series = df[col_name].astype(str).str.lower()
+            mask = pd.Series(False, index=df.index)
+            for tok in query_tokens[:5]:
+                mask = mask | text_series.str.contains(re.escape(tok), na=False)
+            matched_text = df[mask].head(GLOBAL_EXACT_SAMPLE_ROWS) if mask.any() else pd.DataFrame()
+        except Exception:
+            matched_text = pd.DataFrame()
+
+        if not matched_text.empty:
+            lines.append(
+                f"[dataset={ds}] exact text matches in {sheet_name}.{col_name} -> {int(mask.sum())} rows"
+            )
+            preview_cols = _select_preview_columns(df, col_name)
+            for _, row in matched_text.iterrows():
+                rendered: List[str] = []
+                for c in preview_cols:
+                    val = normalize_cell_text(row.get(c))
+                    if val:
+                        rendered.append(f"{c}: {val}")
+                if rendered:
+                    lines.append(" | ".join(rendered))
+            if len(lines) >= GLOBAL_EXACT_MAX_LINES:
+                break
+            continue
+
+        # Column-value evidence fallback.
+        value_counts = normalized_non_empty_text_series(df[col_name]).value_counts().head(GLOBAL_EXACT_TOP_VALUES)
+        if not value_counts.empty:
+            rendered = ", ".join(f"{idx} ({count})" for idx, count in value_counts.items())
+            lines.append(f"[dataset={ds}] top values in {sheet_name}.{col_name}: {rendered}")
+            if len(lines) >= GLOBAL_EXACT_MAX_LINES:
+                break
+
+    return lines[:GLOBAL_EXACT_MAX_LINES]
+
+
+def rank_datasets_for_query(dataset_ids: List[str], query: str, max_datasets: int = GLOBAL_QUERY_DATASETS) -> List[str]:
+    """Rank datasets using quick vector score + schema hints, memoized by query."""
+    if not dataset_ids:
+        return []
+
+    query_key = normalize_text(query)
+    rank_key = f"{query_key}|{','.join(sorted(dataset_ids))}|{max_datasets}"
+    now = time.time()
+    cached = global_rank_cache.get(rank_key)
+    if cached and (now - cached[0] <= GLOBAL_RANK_CACHE_TTL_SECONDS):
+        return cached[1]
+
+    candidate_ids = dataset_ids[:GLOBAL_RANK_SCAN_LIMIT]
+    query_terms = [t for t in query_key.split() if len(t) > 2]
+    hinted = [
+        ds for ds in dataset_ids
+        if any(t in normalize_text(ds) for t in query_terms)
+           or (workbooks.get(ds) and query_mentions_schema(query, workbooks.get(ds) or {}))
+    ]
+    for ds in hinted:
+        if ds not in candidate_ids:
+            candidate_ids.append(ds)
+
+    ranked: List[Tuple[float, str]] = []
+    for ds in candidate_ids:
+        score = 0.0
+        if vector_store:
+            try:
+                hits = vector_store.hybrid_search(ds, query, top_k=1)
+                if hits:
+                    score = max(score, float(hits[0].get("score", 0.0)))
+            except Exception:
+                pass
+        sheets = workbooks.get(ds) or {}
+        if sheets and query_mentions_schema(query, sheets):
+            score += 0.15
+        ranked.append((score, ds))
+
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    top = [ds for _, ds in ranked[:max_datasets]]
+    result = top if top else candidate_ids[:max_datasets]
+    global_rank_cache[rank_key] = (now, result)
+    if len(global_rank_cache) > 500:
+        oldest = min(global_rank_cache.items(), key=lambda kv: kv[1][0])[0]
+        del global_rank_cache[oldest]
+    return result
+
+
+def build_global_context(dataset_ids: List[str], query: str) -> Tuple[str, str]:
+    """Build compact multi-dataset context from top ranked datasets only."""
+    ctx: List[str] = []
+    methods: List[str] = []
+    ranked_ids = rank_datasets_for_query(dataset_ids, query, max_datasets=GLOBAL_QUERY_DATASETS)
+
+    exact_lines = _build_exact_global_evidence(ranked_ids, query)
+    if exact_lines:
+        methods.append("GlobalExact")
+        ctx.append("--- Exact column/row evidence ---")
+        ctx.extend(exact_lines)
+
+    if vector_store:
+        vector_hits: List[Dict[str, Any]] = []
+        for ds in ranked_ids:
+            try:
+                hits = vector_store.hybrid_search(ds, query, top_k=VECTOR_TOP_K)
+            except Exception:
+                hits = []
+            for h in hits:
+                entry = dict(h)
+                entry["dataset_id"] = ds
+                vector_hits.append(entry)
+        vector_hits.sort(key=lambda x: float(x.get("score", 0.0)), reverse=True)
+        vector_hits = vector_hits[: max(4, VECTOR_TOP_K * 2)]
+        if vector_hits:
+            methods.append("GlobalVector")
+            ctx.append("--- Global semantic matches ---")
+            for hit in vector_hits:
+                score = float(hit.get("score", 0.0))
+                ds = hit.get("dataset_id", "")
+                text = str(hit.get("text", ""))[:VECTOR_SNIPPET_CHARS]
+                ctx.append(f"[dataset={ds} score={score:.2f}] {text}")
+
+    if graph_rag and should_use_graph_rag(query):
+        graph_hits: List[Dict[str, Any]] = []
+        for ds in ranked_ids[:2]:
+            try:
+                if ds not in graph_rag.graphs:
+                    ds_sheets = workbooks.get(ds)
+                    if ds_sheets:
+                        graph_rag.build_graph(ds, ds_sheets)
+                hits = graph_rag.retrieve(ds, query, top_k=GRAPH_TOP_K)
+                for h in hits:
+                    item = dict(h)
+                    item["dataset_id"] = ds
+                    graph_hits.append(item)
+            except Exception:
+                continue
+        if graph_hits:
+            methods.append("GlobalGraph")
+            graph_hits.sort(key=lambda x: float(x.get("score", 0.0)), reverse=True)
+            ctx.append("--- Cross-table graph links ---")
+            for hit in graph_hits[: max(3, GRAPH_TOP_K * 2)]:
+                name = str(hit.get("name", ""))[:120]
+                col = hit.get("column", "")
+                ds = hit.get("dataset_id", "")
+                score = float(hit.get("score", 0.0))
+                label = f"{col}: {name}" if col else name
+                ctx.append(f"[dataset={ds} score={score:.2f}] {label}")
+
+    if not ctx:
+        methods.append("GlobalSchema")
+        ctx.append("No high-confidence global retrieval match.")
+        for ds in ranked_ids[:3]:
+            ds_sheets = workbooks.get(ds) or {}
+            for sheet_name, df in ds_sheets.items():
+                cols = ", ".join(str(c) for c in list(df.columns)[:20])
+                ctx.append(f"{ds}::{sheet_name} -> {cols}")
+
+    return "\n".join(ctx), " + ".join(methods)
+
+
+async def _run_full_reindex(force_rebuild: bool = True) -> None:
+    global reindex_state
+    reindex_state = {"running": True, "completed": False, "processed": 0, "total": 0, "errors": []}
+    try:
+        dataset_ids = await ensure_all_schema_datasets_loaded(force_refresh=True)
+        reindex_state["total"] = len(dataset_ids)
+        for ds in dataset_ids:
+            sheets = workbooks.get(ds) or {}
+            if not sheets:
+                continue
+            try:
+                await asyncio.to_thread(index_workbook, ds, sheets, force_rebuild, True)
+                indexed_signatures[ds] = workbook_signature(sheets)
+            except Exception as e:
+                reindex_state["errors"].append(f"{ds}: {e}")
+            finally:
+                reindex_state["processed"] += 1
+    finally:
+        reindex_state["running"] = False
+        reindex_state["completed"] = True
+
+
+async def startup_schema_warmup() -> None:
+    """Non-blocking startup warmup for all schema datasets."""
+    try:
+        await _refresh_global_dataset_cache(force_refresh=True)
+        for ds in list(global_dataset_ids_cache):
+            sheets = workbooks.get(ds)
+            if sheets:
+                schedule_index_build(ds, sheets)
+        print(f"✓ Startup warmup: loaded={len(global_dataset_ids_cache)}")
+    except Exception as e:
+        print(f"✗ Startup warmup failed: {e}")
+
+
+async def schema_change_watcher() -> None:
+    """Periodically refresh schema datasets and auto-index only changed ones."""
+    while True:
+        try:
+            await asyncio.sleep(max(15, AUTO_SCHEMA_WATCH_SECONDS))
+            await _refresh_global_dataset_cache(force_refresh=True)
+            for ds in list(global_dataset_ids_cache):
+                sheets = workbooks.get(ds)
+                if sheets:
+                    schedule_index_build(ds, sheets)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            print(f"Schema watcher error: {e}")
 
 
 async def remember_turn(workbook: str, user_query: str, assistant_answer: str) -> None:
@@ -1136,12 +1902,21 @@ async def remember_turn(workbook: str, user_query: str, assistant_answer: str) -
 
 @app.get("/api/workbooks")
 async def list_workbooks(table_name: Optional[str] = None):
-    """List workbooks stored in database."""
+    """List data sources. Without table_name, return schema tables."""
+    global global_dataset_refresh_task
     try:
-        names = await list_workbook_names_db(table_name)
+        if table_name and table_name.strip():
+            names = await list_workbook_names_db(table_name)
+            source = normalize_table_name(table_name)
+        else:
+            names = await list_schema_tables()
+            source = DB_SCHEMA
+            if not global_dataset_ids_cache and not global_dataset_refresh_task:
+                # Do not block response; warm cache in background.
+                global_dataset_refresh_task = asyncio.create_task(_refresh_global_dataset_cache())
     except Exception as e:
         return JSONResponse({"error": str(e)}, status_code=400)
-    return {"table_name": normalize_table_name(table_name), "workbooks": names}
+    return {"table_name": source, "workbooks": names}
 
 
 @app.get("/api/workbooks/{workbook}/sheets")
@@ -1168,7 +1943,10 @@ async def select_workbook(workbook: str, table_name: Optional[str] = None):
     if error:
         return error
 
-    status = index_workbook(dataset_id, sheets)
+    schedule_index_build(dataset_id, sheets)
+    is_indexing = dataset_id in indexing_tasks and not indexing_tasks[dataset_id].done()
+    signature = workbook_signature(sheets)
+    already_indexed = indexed_signatures.get(dataset_id) == signature
     history = await get_recent_history(dataset_id, limit=MAX_HISTORY * 4)
 
     return {
@@ -1178,23 +1956,17 @@ async def select_workbook(workbook: str, table_name: Optional[str] = None):
         "dataset_id": dataset_id,
         "sheets": list(sheets.keys()),
         "total_rows": sum(len(df) for df in sheets.values()),
-        "vector_index": status["vector"],
-        "graph_index": status["graph"],
+        "vector_index": "indexing in background" if is_indexing else ("ready" if already_indexed else "scheduled"),
+        "graph_index": "indexing in background" if is_indexing else ("ready" if already_indexed else "scheduled"),
         "history": history,
     }
 
 
 @app.post("/chat")
 async def chat(request: ChatRequest):
-    """Main chat endpoint with deterministic + RAG + general routing."""
-    workbook_name = normalize_workbook_name(request.workbook)
-    source_table = normalize_table_name(request.table_name)
-    if not workbook_name:
-        return JSONResponse({"error": "Workbook not provided"}, status_code=400)
-
-    sheets, error, dataset_id = await ensure_workbook_loaded(workbook_name, source_table)
-    if error:
-        return error
+    """Global chat endpoint over all indexed schema datasets."""
+    dataset_id = "__global__"
+    sheets: Dict[str, pd.DataFrame] = {}
 
     query = request.message.strip()
     if not query:
@@ -1202,7 +1974,7 @@ async def chat(request: ChatRequest):
 
     route_steps: List[str] = []
     semantic_query = apply_query_synonyms(query)
-    mode = classify_query(semantic_query, sheets)
+    mode = classify_query(semantic_query, sheets if sheets else {})
     intent = detect_query_intent(
         semantic_query,
         apply_query_synonyms=apply_query_synonyms,
@@ -1211,7 +1983,7 @@ async def chat(request: ChatRequest):
     )
     route_steps.append(f"classify:{mode}")
     route_steps.append(f"intent:{intent}")
-    signature = workbook_signature(sheets)
+    signature = "global"
     cache_id = cache_key(dataset_id, semantic_query, mode, signature)
     if cache_id in cache:
         route_steps.append("cache:hit")
@@ -1221,100 +1993,30 @@ async def chat(request: ChatRequest):
     if mode == "general":
         route_steps.append("llm:general")
         answer = await ask_llm_general(query, workbook=dataset_id)
+        if not clean(answer):
+            answer = "I could not generate a text response for this request. Please retry."
         set_cache(cache_id, answer)
         await remember_turn(dataset_id, query, answer)
         log_route_decision(dataset_id, query, route_steps)
-        return {"response": answer, "source": f"AI ({OLLAMA_MODEL}) - General"}
+        return {"response": answer, "source": f"AI ({llm_source_label()}) - General"}
 
-    # Deterministic exact-intent path first (lookup/aggregate/list only).
-    deterministic_answer: Optional[str] = None
-    deterministic_method: Optional[str] = None
-    if intent in {"lookup", "aggregate", "list"}:
-        deterministic_answer, deterministic_method = answer_exact_intent(
-            sheets,
-            semantic_query,
-            apply_query_synonyms=apply_query_synonyms,
-            is_summary_like_query=is_summary_like_query,
-            wants_explanation=wants_explanation,
-            find_sheet_mentions=find_sheet_mentions,
-            best_matching_column=best_matching_column,
-            parse_condition=parse_condition,
-            apply_condition=apply_condition,
-            normalize_key=normalize_key,
-        )
-        route_steps.append("deterministic_engine:exact")
-    else:
-        route_steps.append("deterministic_engine:skipped")
+    route_steps.append("scope:global")
+    dataset_ids = await get_global_dataset_ids_cached()
+    if not dataset_ids:
+        return {"response": "No datasets are available to query.", "source": "GlobalRAG"}
 
-    if deterministic_answer:
-        if should_use_deterministic(query, deterministic_method):
-            route_steps.append(f"deterministic:{deterministic_method}")
-            set_cache(cache_id, deterministic_answer)
-            await remember_turn(dataset_id, query, deterministic_answer)
-            log_route_decision(dataset_id, query, route_steps)
-            return {"response": deterministic_answer, "source": deterministic_method}
-        route_steps.append(f"deterministic:deferred({deterministic_method})")
-
-    # Build RAG context and ask LLM
-    route_steps.append("deterministic:none")
-    context, methods = build_context(sheets, semantic_query, dataset_id)
+    context, methods = build_global_context(dataset_ids, semantic_query)
     route_steps.append(f"context:{methods}")
-    if methods == "SchemaOnly":
-        rewritten = await rewrite_query_for_data(semantic_query, workbook=dataset_id)
-        if normalize_text(rewritten) != normalize_text(semantic_query):
-            route_steps.append(f"rewrite:{rewritten}")
-            deterministic_answer, deterministic_method = deterministic_data_answer(sheets, rewritten)
-            if deterministic_answer:
-                route_steps.append(f"deterministic_rewrite:{deterministic_method}")
-                set_cache(cache_id, deterministic_answer)
-                await remember_turn(dataset_id, query, deterministic_answer)
-                log_route_decision(dataset_id, query, route_steps)
-                return {"response": deterministic_answer, "source": f"{deterministic_method} (Rewritten)"}
-
-            context, methods = build_context(sheets, rewritten, dataset_id)
-            route_steps.append(f"context_rewrite:{methods}")
-            semantic_query = rewritten
-
-        if methods == "SchemaOnly":
-            route_steps.append("llm:schema_fallback")
-            context = compact_schema_context(sheets)
-            answer = await ask_llm(context, semantic_query, dataset_id)
-            answer = polish_answer(answer, semantic_query)
-            set_cache(cache_id, answer)
-            await remember_turn(dataset_id, query, answer)
-            log_route_decision(dataset_id, query, route_steps)
-            return {"response": answer, "source": "LLMSchemaFallback"}
-
-    route_steps.append("llm:data")
     answer = await ask_llm(context, semantic_query, dataset_id)
 
-    # Fallback to general answer only when user likely asked knowledge question
-    answer_lower = answer.lower() if answer else ""
-    low_confidence = (
-        not answer
-        or answer_lower.startswith("error:")
-        or "no data found" in answer_lower
-        or "i don't know" in answer_lower
-        or "educated guess" in answer_lower
-        or "i'll assume" in answer_lower
-        or "i will assume" in answer_lower
-        or "might return" in answer_lower
-    )
-    is_data_query = query_mentions_schema(semantic_query, sheets) or is_explicit_data_request(semantic_query)
-    if low_confidence and is_data_query:
-        route_steps.append("low_confidence:data_retry_schema")
-        answer = await ask_llm(compact_schema_context(sheets), semantic_query, dataset_id)
-        methods = "LowConfidenceSchemaRetry"
-    if low_confidence and not is_data_query:
-        route_steps.append("low_confidence:general")
-        answer = await ask_llm_general(query, workbook=dataset_id)
-        methods = "GeneralFallback"
-
     answer = polish_answer(answer, query)
+    if not clean(answer):
+        answer = "I could not generate a text response for this request. Please retry."
     set_cache(cache_id, answer)
     await remember_turn(dataset_id, query, answer)
+    route_steps.append("llm:global_data")
     log_route_decision(dataset_id, query, route_steps)
-    return {"response": answer, "source": f"AI ({OLLAMA_MODEL}) + {methods}"}
+    return {"response": answer, "source": f"AI ({llm_source_label()}) + {methods}"}
 
 
 @app.post("/chat/local")
@@ -1341,7 +2043,8 @@ async def chat_local(request: ChatRequest):
     if context:
         lines = [line.strip() for line in context.split('\n') if line.strip() and ":" in line]
         if lines:
-            return {"response": "\n".join(lines[:12]), "source": f"Local ({methods})"}
+            local_line_limit = 120 if wants_large_output(query) else 12
+            return {"response": "\n".join(lines[:local_line_limit]), "source": f"Local ({methods})"}
 
     return {"response": "No strong local match found. Try AI mode.", "source": "Local Search"}
 
@@ -1359,7 +2062,13 @@ async def analyze_workbook(workbook: str, table_name: Optional[str] = None):
     for name, df in sheets.items():
         cols = list(df.columns)
         # Find potential keys (unique columns)
-        keys = [c for c in cols if df[c].nunique() == len(df)]
+        row_count = len(df)
+        keys = []
+        if row_count > 0:
+            for c in cols:
+                col_values = normalized_non_empty_text_series(df[c])
+                if int(col_values.nunique(dropna=True)) == row_count:
+                    keys.append(c)
         
         analysis["sheets"][name] = {
             "rows": len(df),
@@ -1389,6 +2098,37 @@ async def clear_cache():
     return {"message": "Cache cleared"}
 
 
+@app.post("/api/workbooks/refresh")
+async def refresh_workbooks():
+    """Refresh schema table cache and trigger background indexing for newly loaded datasets."""
+    await _refresh_global_dataset_cache(force_refresh=True)
+    for ds in list(global_dataset_ids_cache):
+        sheets = workbooks.get(ds)
+        if sheets:
+            schedule_index_build(ds, sheets)
+    return {
+        "message": "Schema datasets refreshed",
+        "count": len(global_dataset_ids_cache),
+        "datasets": global_dataset_ids_cache,
+    }
+
+
+@app.post("/api/reindex/all")
+async def reindex_all(force_rebuild: bool = False):
+    """Start background reindex for all the datasets which are not indexed."""
+    global reindex_task
+    if reindex_task and not reindex_task.done():
+        return {"message": "Reindex already running", **reindex_state}
+    reindex_task = asyncio.create_task(_run_full_reindex(force_rebuild=force_rebuild))
+    return {"message": "Reindex started", **reindex_state}
+
+
+@app.get("/api/reindex/status")
+async def reindex_status():
+    """Get reindex progress."""
+    return dict(reindex_state)
+
+
 @app.delete("/api/workbooks/{workbook}/history")
 async def clear_workbook_history(workbook: str, table_name: Optional[str] = None):
     """Clear conversation history for a workbook."""
@@ -1402,16 +2142,27 @@ async def clear_workbook_history(workbook: str, table_name: Optional[str] = None
     return {"message": "History cleared", "workbook": wb_name, "table_name": source_table}
 
 
+@app.delete("/api/history/global")
+async def clear_global_history():
+    """Clear global AI chat history (cross-dataset mode)."""
+    await clear_history_db("__global__")
+    cache.clear()
+    return {"message": "Global history cleared", "workbook": "__global__"}
+
+
 @app.get("/api/status")
 async def get_status():
     """Get system status including active RAG components."""
     return {
         "version": "3.2.0",
-        "model": OLLAMA_MODEL,
+        "model": llm_source_label(),
+        "llm_provider": LLM_PROVIDER,
         "vector_store": "available" if vector_store else "not available",
         "graph_rag": "available" if graph_rag else "not available",
         "loaded_workbooks": list(workbooks.keys()),
-        "cache_size": len(cache)
+        "cache_size": len(cache),
+        "dataset_cache_count": len(global_dataset_ids_cache),
+        "indexing_active": len([1 for t in indexing_tasks.values() if not t.done()]),
     }
 
 
@@ -1455,7 +2206,8 @@ async def static(path: str):
 print(f"✓ DataMind v3.2")
 print("  Workbook source: PostgreSQL")
 print(f"  Default file source table: {DEFAULT_FILE_SOURCE_TABLE}")
-print(f"  Model: {OLLAMA_MODEL}")
+print(f"  LLM provider: {LLM_PROVIDER}")
+print(f"  Model: {llm_source_label()}")
 print(f"  Vector Store: {'✓' if vector_store else '✗'}")
 print(f"  Graph RAG: {'✓' if graph_rag else '✗'}")
 
