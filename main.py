@@ -91,6 +91,8 @@ MAX_LLM_CONTEXT_CHARS = int(os.getenv("MAX_LLM_CONTEXT_CHARS", "4500"))
 MAX_LLM_RETRY_CONTEXT_CHARS = int(os.getenv("MAX_LLM_RETRY_CONTEXT_CHARS", "1800"))
 VECTOR_TOP_K = int(os.getenv("VECTOR_TOP_K", "4"))
 GRAPH_TOP_K = int(os.getenv("GRAPH_TOP_K", "2"))
+GLOBAL_GRAPH_DATASETS = int(os.getenv("GLOBAL_GRAPH_DATASETS", "3"))
+GRAPH_TRAVERSAL_HOPS = int(os.getenv("GRAPH_TRAVERSAL_HOPS", "2"))
 VECTOR_SNIPPET_CHARS = int(os.getenv("VECTOR_SNIPPET_CHARS", "220"))
 GRAPH_CONTEXT_CHARS = int(os.getenv("GRAPH_CONTEXT_CHARS", "520"))
 POSTPROCESS_MAX_LINES = int(os.getenv("POSTPROCESS_MAX_LINES", "30"))
@@ -1800,15 +1802,26 @@ def build_global_context(dataset_ids: List[str], query: str) -> Tuple[str, str]:
                 text = str(hit.get("text", ""))[:VECTOR_SNIPPET_CHARS]
                 ctx.append(f"[dataset={ds} score={score:.2f}] {text}")
 
-    if graph_rag and should_use_graph_rag(query):
+    if graph_rag:
         graph_hits: List[Dict[str, Any]] = []
-        for ds in ranked_ids[:2]:
+        entities: List[str] = []
+        try:
+            entities = graph_rag.extract_query_entities(query)
+        except Exception:
+            entities = []
+        for ds in ranked_ids[:GLOBAL_GRAPH_DATASETS]:
             try:
                 if ds not in graph_rag.graphs:
                     ds_sheets = workbooks.get(ds)
                     if ds_sheets:
                         graph_rag.build_graph(ds, ds_sheets)
-                hits = graph_rag.retrieve(ds, query, top_k=GRAPH_TOP_K)
+                hits = graph_rag.retrieve_with_traversal(
+                    ds,
+                    query,
+                    entities=entities,
+                    top_k=max(3, GRAPH_TOP_K * 2),
+                    max_hops=GRAPH_TRAVERSAL_HOPS,
+                )
                 for h in hits:
                     item = dict(h)
                     item["dataset_id"] = ds
@@ -1818,7 +1831,11 @@ def build_global_context(dataset_ids: List[str], query: str) -> Tuple[str, str]:
         if graph_hits:
             methods.append("GlobalGraph")
             graph_hits.sort(key=lambda x: float(x.get("score", 0.0)), reverse=True)
-            ctx.append("--- Cross-table graph links ---")
+            if entities:
+                methods.append("GraphEntityTraversal")
+                ctx.append(f"--- Graph entity traversal ({', '.join(entities[:6])}) ---")
+            else:
+                ctx.append("--- Cross-table graph links ---")
             for hit in graph_hits[: max(3, GRAPH_TOP_K * 2)]:
                 name = str(hit.get("name", ""))[:120]
                 col = hit.get("column", "")
