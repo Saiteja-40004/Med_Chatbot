@@ -11,6 +11,7 @@ xlrd
 
 # ===== LLM Providers =====
 ollama
+openai
 
 # ===== Vector Store =====
 faiss-cpu

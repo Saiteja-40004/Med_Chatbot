@@ -1634,43 +1634,94 @@ def _build_exact_global_evidence(ranked_ids: List[str], query: str) -> List[str]
     """Build deterministic column/row evidence across top-ranked datasets."""
     lines: List[str] = []
     threshold = _extract_relative_threshold(query)
-    normalized_q = normalize_text(query)
-    expanded_query = query
-    if "mean percentage" in normalized_q or "outcome value" in normalized_q:
-        expanded_query = f"{query} outcome_value mean_percentage response_rate"
-
     stop_words = {
         "list", "show", "give", "provide", "about", "with", "that", "this", "from", "across",
         "all", "the", "has", "have", "for", "data", "dataset", "table", "file", "value", "values",
     }
     query_tokens = [t for t in normalize_text(query).split() if len(t) >= 4 and t not in stop_words]
+    query_token_set = set(query_tokens)
+
+    def score_column_for_threshold(df: pd.DataFrame, col_name: str) -> float:
+        col_norm = normalize_text(col_name)
+        col_words = set(col_norm.split())
+        if not col_words:
+            return 0.0
+        try:
+            numeric_ratio = float(pd.to_numeric(df[col_name], errors="coerce").notna().mean())
+        except Exception:
+            numeric_ratio = 0.0
+        if numeric_ratio <= 0.0:
+            return 0.0
+        overlap = len([w for w in query_token_set if w in col_words or w in col_norm])
+        # Generic scoring: lexical overlap + numeric readiness.
+        return (overlap * 2.0) + (numeric_ratio * 2.0)
 
     for ds in ranked_ids[:GLOBAL_EXACT_MAX_DATASETS]:
         sheets = workbooks.get(ds) or {}
         if not sheets:
             continue
-        col_match = best_matching_column(expanded_query, sheets)
-        if not col_match:
-            continue
-
-        sheet_name, col_name = col_match
-        df = sheets.get(sheet_name)
-        if df is None or df.empty or col_name not in df.columns:
-            continue
-
+        candidates: List[Tuple[float, str, str]] = []
         if threshold:
-            op, value = threshold
+            for sheet_name, df in sheets.items():
+                if df is None or df.empty:
+                    continue
+                for col in df.columns:
+                    col_name = str(col)
+                    score = score_column_for_threshold(df, col_name)
+                    if score > 0:
+                        candidates.append((score, sheet_name, col_name))
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            candidates = candidates[:3]
+        else:
+            col_match = best_matching_column(query, sheets)
+            if col_match:
+                candidates = [(1.0, col_match[0], col_match[1])]
+
+        for _, sheet_name, col_name in candidates:
+            df = sheets.get(sheet_name)
+            if df is None or df.empty or col_name not in df.columns:
+                continue
+
+            if threshold:
+                op, value = threshold
+                try:
+                    mask = apply_condition(df, col_name, op, str(value))
+                    matched = df[mask].head(GLOBAL_EXACT_SAMPLE_ROWS)
+                except Exception:
+                    matched = pd.DataFrame()
+                if not matched.empty:
+                    lines.append(
+                        f"[dataset={ds}] filter {sheet_name}.{col_name} ({op} {value:g}) -> {int(mask.sum())} rows"
+                    )
+                    preview_cols = _select_preview_columns(df, col_name)
+                    for _, row in matched.iterrows():
+                        rendered: List[str] = []
+                        for c in preview_cols:
+                            val = normalize_cell_text(row.get(c))
+                            if val:
+                                rendered.append(f"{c}: {val}")
+                        if rendered:
+                            lines.append(" | ".join(rendered))
+                    if len(lines) >= GLOBAL_EXACT_MAX_LINES:
+                        break
+                    continue
+
+            # Text-match fallback for condition-free evidence queries.
             try:
-                mask = apply_condition(df, col_name, op, str(value))
-                matched = df[mask].head(GLOBAL_EXACT_SAMPLE_ROWS)
+                text_series = df[col_name].astype(str).str.lower()
+                mask = pd.Series(False, index=df.index)
+                for tok in query_tokens[:6]:
+                    mask = mask | text_series.str.contains(re.escape(tok), na=False)
+                matched_text = df[mask].head(GLOBAL_EXACT_SAMPLE_ROWS) if mask.any() else pd.DataFrame()
             except Exception:
-                matched = pd.DataFrame()
-            if not matched.empty:
+                matched_text = pd.DataFrame()
+
+            if not matched_text.empty:
                 lines.append(
-                    f"[dataset={ds}] exact filter on {sheet_name}.{col_name} ({op} {value:g}) -> {int(mask.sum())} rows"
+                    f"[dataset={ds}] matches in {sheet_name}.{col_name} -> {int(mask.sum())} rows"
                 )
                 preview_cols = _select_preview_columns(df, col_name)
-                for _, row in matched.iterrows():
+                for _, row in matched_text.iterrows():
                     rendered: List[str] = []
                     for c in preview_cols:
                         val = normalize_cell_text(row.get(c))
@@ -1682,40 +1733,15 @@ def _build_exact_global_evidence(ranked_ids: List[str], query: str) -> List[str]
                     break
                 continue
 
-        # Text match fallback on matched column.
-        try:
-            text_series = df[col_name].astype(str).str.lower()
-            mask = pd.Series(False, index=df.index)
-            for tok in query_tokens[:5]:
-                mask = mask | text_series.str.contains(re.escape(tok), na=False)
-            matched_text = df[mask].head(GLOBAL_EXACT_SAMPLE_ROWS) if mask.any() else pd.DataFrame()
-        except Exception:
-            matched_text = pd.DataFrame()
+            value_counts = normalized_non_empty_text_series(df[col_name]).value_counts().head(GLOBAL_EXACT_TOP_VALUES)
+            if not value_counts.empty:
+                rendered = ", ".join(f"{idx} ({count})" for idx, count in value_counts.items())
+                lines.append(f"[dataset={ds}] top values in {sheet_name}.{col_name}: {rendered}")
+                if len(lines) >= GLOBAL_EXACT_MAX_LINES:
+                    break
 
-        if not matched_text.empty:
-            lines.append(
-                f"[dataset={ds}] exact text matches in {sheet_name}.{col_name} -> {int(mask.sum())} rows"
-            )
-            preview_cols = _select_preview_columns(df, col_name)
-            for _, row in matched_text.iterrows():
-                rendered: List[str] = []
-                for c in preview_cols:
-                    val = normalize_cell_text(row.get(c))
-                    if val:
-                        rendered.append(f"{c}: {val}")
-                if rendered:
-                    lines.append(" | ".join(rendered))
-            if len(lines) >= GLOBAL_EXACT_MAX_LINES:
-                break
-            continue
-
-        # Column-value evidence fallback.
-        value_counts = normalized_non_empty_text_series(df[col_name]).value_counts().head(GLOBAL_EXACT_TOP_VALUES)
-        if not value_counts.empty:
-            rendered = ", ".join(f"{idx} ({count})" for idx, count in value_counts.items())
-            lines.append(f"[dataset={ds}] top values in {sheet_name}.{col_name}: {rendered}")
-            if len(lines) >= GLOBAL_EXACT_MAX_LINES:
-                break
+        if len(lines) >= GLOBAL_EXACT_MAX_LINES:
+            break
 
     return lines[:GLOBAL_EXACT_MAX_LINES]
 
@@ -1773,42 +1799,37 @@ def build_global_context(dataset_ids: List[str], query: str) -> Tuple[str, str]:
     ctx: List[str] = []
     methods: List[str] = []
     ranked_ids = rank_datasets_for_query(dataset_ids, query, max_datasets=GLOBAL_QUERY_DATASETS)
+    entities: List[str] = []
 
-    exact_lines = _build_exact_global_evidence(ranked_ids, query)
-    if exact_lines:
-        methods.append("GlobalExact")
-        ctx.append("--- Exact column/row evidence ---")
-        ctx.extend(exact_lines)
-
-    if vector_store:
-        vector_hits: List[Dict[str, Any]] = []
-        for ds in ranked_ids:
-            try:
-                hits = vector_store.hybrid_search(ds, query, top_k=VECTOR_TOP_K)
-            except Exception:
-                hits = []
-            for h in hits:
-                entry = dict(h)
-                entry["dataset_id"] = ds
-                vector_hits.append(entry)
-        vector_hits.sort(key=lambda x: float(x.get("score", 0.0)), reverse=True)
-        vector_hits = vector_hits[: max(4, VECTOR_TOP_K * 2)]
-        if vector_hits:
-            methods.append("GlobalVector")
-            ctx.append("--- Global semantic matches ---")
-            for hit in vector_hits:
-                score = float(hit.get("score", 0.0))
-                ds = hit.get("dataset_id", "")
-                text = str(hit.get("text", ""))[:VECTOR_SNIPPET_CHARS]
-                ctx.append(f"[dataset={ds} score={score:.2f}] {text}")
-
+    # Step 2: extract entities from query
     if graph_rag:
-        graph_hits: List[Dict[str, Any]] = []
-        entities: List[str] = []
         try:
             entities = graph_rag.extract_query_entities(query)
         except Exception:
             entities = []
+
+    if entities:
+        methods.append("EntityExtract")
+
+    # Generic structured evidence for condition/filter style questions.
+    condition_like = bool(
+        _extract_relative_threshold(query)
+        or parse_condition(query)
+        or re.search(
+            r"\b(where|contains|equals|equal to|between|above|below|under|over|less than|greater than|at least|at most)\b",
+            normalize_text(query),
+        )
+    )
+    if condition_like:
+        exact_lines = _build_exact_global_evidence(ranked_ids, query)
+        if exact_lines:
+            methods.append("GlobalStructuredEvidence")
+            ctx.append("--- Structured row evidence ---")
+            ctx.extend(exact_lines)
+
+    # Step 3: graph traversal from extracted entities
+    if graph_rag:
+        graph_hits: List[Dict[str, Any]] = []
         for ds in ranked_ids[:GLOBAL_GRAPH_DATASETS]:
             try:
                 if ds not in graph_rag.graphs:
@@ -1829,7 +1850,7 @@ def build_global_context(dataset_ids: List[str], query: str) -> Tuple[str, str]:
             except Exception:
                 continue
         if graph_hits:
-            methods.append("GlobalGraph")
+            methods.append("GlobalGraphTraversal")
             graph_hits.sort(key=lambda x: float(x.get("score", 0.0)), reverse=True)
             if entities:
                 methods.append("GraphEntityTraversal")
@@ -1844,16 +1865,58 @@ def build_global_context(dataset_ids: List[str], query: str) -> Tuple[str, str]:
                 label = f"{col}: {name}" if col else name
                 ctx.append(f"[dataset={ds} score={score:.2f}] {label}")
 
-    if not ctx:
-        methods.append("GlobalSchema")
-        ctx.append("No high-confidence global retrieval match.")
-        for ds in ranked_ids[:3]:
-            ds_sheets = workbooks.get(ds) or {}
-            for sheet_name, df in ds_sheets.items():
-                cols = ", ".join(str(c) for c in list(df.columns)[:20])
-                ctx.append(f"{ds}::{sheet_name} -> {cols}")
+    # Step 4: FAISS retrieval (question + key entities)
+    if vector_store:
+        vector_hits: List[Dict[str, Any]] = []
+        for ds in ranked_ids:
+            try:
+                hits = vector_store.hybrid_search(ds, query, top_k=VECTOR_TOP_K)
+            except Exception:
+                hits = []
+            # Entity-expanded retrieval improves acronym/code recall (e.g., ACR50).
+            for ent in entities[:4]:
+                try:
+                    ent_hits = vector_store.hybrid_search(ds, ent, top_k=1)
+                    if ent_hits:
+                        hits.extend(ent_hits)
+                except Exception:
+                    continue
+            for h in hits:
+                entry = dict(h)
+                entry["dataset_id"] = ds
+                vector_hits.append(entry)
+        # De-duplicate by dataset+text and add lexical bonus for entity overlap.
+        dedup: Dict[str, Dict[str, Any]] = {}
+        for h in vector_hits:
+            ds = str(h.get("dataset_id", ""))
+            text = str(h.get("text", ""))
+            key = f"{ds}|{hashlib.md5(text.encode('utf-8', errors='ignore')).hexdigest()[:12]}"
+            prev = dedup.get(key)
+            if (prev is None) or (float(h.get("score", 0.0)) > float(prev.get("score", 0.0))):
+                dedup[key] = h
+        scored_hits: List[Dict[str, Any]] = []
+        for h in dedup.values():
+            text_low = str(h.get("text", "")).lower()
+            base = float(h.get("score", 0.0))
+            overlap = sum(1 for e in entities[:6] if e and e in text_low)
+            h["rank_score"] = base + (0.08 * overlap)
+            scored_hits.append(h)
+        scored_hits.sort(key=lambda x: float(x.get("rank_score", 0.0)), reverse=True)
+        vector_hits = scored_hits[: max(8, VECTOR_TOP_K * 3)]
+        if vector_hits:
+            methods.append("GlobalVector")
+            ctx.append("--- Global semantic matches ---")
+            for hit in vector_hits:
+                score = float(hit.get("score", 0.0))
+                ds = hit.get("dataset_id", "")
+                text = str(hit.get("text", ""))[:VECTOR_SNIPPET_CHARS]
+                ctx.append(f"[dataset={ds} score={score:.2f}] {text}")
 
-    return "\n".join(ctx), " + ".join(methods)
+    if not methods:
+        methods.append("NoRelevantRetrieval")
+
+    # Step 5+6: merged relevant graph+vector context for LLM
+    return "\n".join(ctx), " + ".join(dict.fromkeys(methods))
 
 
 async def _run_full_reindex(force_rebuild: bool = True) -> None:
@@ -1983,7 +2046,6 @@ async def select_workbook(workbook: str, table_name: Optional[str] = None):
 async def chat(request: ChatRequest):
     """Global chat endpoint over all indexed schema datasets."""
     dataset_id = "__global__"
-    sheets: Dict[str, pd.DataFrame] = {}
 
     query = request.message.strip()
     if not query:
@@ -1991,15 +2053,8 @@ async def chat(request: ChatRequest):
 
     route_steps: List[str] = []
     semantic_query = apply_query_synonyms(query)
-    mode = classify_query(semantic_query, sheets if sheets else {})
-    intent = detect_query_intent(
-        semantic_query,
-        apply_query_synonyms=apply_query_synonyms,
-        is_summary_like_query=is_summary_like_query,
-        wants_explanation=wants_explanation,
-    )
-    route_steps.append(f"classify:{mode}")
-    route_steps.append(f"intent:{intent}")
+    mode = "global_rag_pipeline"
+    route_steps.append("pipeline:global_graph+vector")
     signature = "global"
     cache_id = cache_key(dataset_id, semantic_query, mode, signature)
     if cache_id in cache:
@@ -2007,22 +2062,17 @@ async def chat(request: ChatRequest):
         log_route_decision(dataset_id, query, route_steps)
         return {"response": cache[cache_id], "source": "Cached"}
 
-    if mode == "general":
-        route_steps.append("llm:general")
-        answer = await ask_llm_general(query, workbook=dataset_id)
-        if not clean(answer):
-            answer = "I could not generate a text response for this request. Please retry."
-        set_cache(cache_id, answer)
-        await remember_turn(dataset_id, query, answer)
-        log_route_decision(dataset_id, query, route_steps)
-        return {"response": answer, "source": f"AI ({llm_source_label()}) - General"}
-
     route_steps.append("scope:global")
     dataset_ids = await get_global_dataset_ids_cached()
     if not dataset_ids:
         return {"response": "No datasets are available to query.", "source": "GlobalRAG"}
 
     context, methods = build_global_context(dataset_ids, semantic_query)
+    if not clean(context):
+        return {
+            "response": "I could not find relevant graph/vector evidence for this question. Please add a key term, entity, ID, or column hint.",
+            "source": "GlobalRAG-NoEvidence",
+        }
     route_steps.append(f"context:{methods}")
     answer = await ask_llm(context, semantic_query, dataset_id)
 

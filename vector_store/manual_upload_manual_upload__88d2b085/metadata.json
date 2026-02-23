@@ -1,0 +1,6 @@
+{
+  "workbook": "manual_upload:manual_upload",
+  "num_chunks": 4,
+  "embedding_model": "models/all-MiniLM-L6-v2",
+  "embedding_dim": 384
+}

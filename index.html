@@ -937,7 +937,7 @@
                         <i class="fas fa-comments"></i>
                     </div>
                     <h2>Welcome to DataMind</h2>
-                    <p>Select a data file from the sidebar to start analyzing your data with AI-powered intelligence</p>
+                    <p>Ask across all loaded datasets in AI mode, or select a file for focused Local mode analysis.</p>
                     <div class="features">
                         <div class="feature-card">
                             <i class="fas fa-search"></i>
@@ -979,14 +979,13 @@
         </div>
     </div>
 
-    <script>
+        <script>
         const API_BASE = 'http://127.0.0.1:8000';
         const urlParams = new URLSearchParams(window.location.search);
         let activeTableName = (urlParams.get('table_name') || '').trim();
         let currentWorkbook = null;
         let useAIMode = true;
 
-        // Elements
         const workbooksList = document.getElementById('workbooksList');
         const emptyWorkbooks = document.getElementById('emptyWorkbooks');
         const chatMessages = document.getElementById('chatMessages');
@@ -1003,12 +1002,13 @@
         const applyTableBtn = document.getElementById('applyTableBtn');
         const sourceLabel = document.getElementById('sourceLabel');
 
-        // Initialize
         tableNameInput.value = activeTableName;
         updateSourceLabel();
+        updateModeButtons();
+        updateActiveScopeBadge();
+        updateChatAvailability();
         loadWorkbooks();
 
-        // Event Listeners
         sendBtn.addEventListener('click', sendMessage);
         chatInput.addEventListener('keypress', (e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
@@ -1017,48 +1017,49 @@
             }
         });
 
-        // Mode toggle
         aiModeBtn.addEventListener('click', () => {
             useAIMode = true;
             updateModeButtons();
-            showNotification('🤖 AI Mode activated - Using semantic search + LLM');
+            updateActiveScopeBadge();
+            updateChatAvailability();
+            showNotification('AI mode activated - global semantic query across datasets.');
         });
 
         localModeBtn.addEventListener('click', () => {
             useAIMode = false;
             updateModeButtons();
-            showNotification('⚡ Local Mode activated - Direct data lookup');
+            updateActiveScopeBadge();
+            updateChatAvailability();
+            showNotification('Local mode activated - select one dataset for deterministic lookup.');
         });
 
-        // New Chat
         newChatBtn.addEventListener('click', async () => {
-            if (!currentWorkbook) {
-                showNotification('Please select a file first', 'warning');
-                return;
-            }
-            
             chatMessages.innerHTML = '';
-            
             try {
-                const historyUrl = new URL(`${API_BASE}/api/workbooks/${encodeURIComponent(currentWorkbook)}/history`);
-                if (activeTableName) historyUrl.searchParams.set('table_name', activeTableName);
-                await fetch(historyUrl.toString(), {
-                    method: 'DELETE'
-                });
+                if (useAIMode) {
+                    await fetch(`${API_BASE}/api/history/global`, { method: 'DELETE' });
+                } else if (currentWorkbook) {
+                    const historyUrl = new URL(`${API_BASE}/api/workbooks/${encodeURIComponent(currentWorkbook)}/history`);
+                    if (activeTableName) historyUrl.searchParams.set('table_name', activeTableName);
+                    await fetch(historyUrl.toString(), { method: 'DELETE' });
+                } else {
+                    // local mode without selection: no persisted history to clear
+                }
             } catch (e) {}
-            
-            addMessage('bot', `✨ Fresh conversation started! Ask me anything about <strong>${currentWorkbook}</strong>`, null, true);
+
+            if (useAIMode && !currentWorkbook) {
+                addMessage('bot', 'Fresh global conversation started across all loaded datasets.', null, true);
+            } else if (currentWorkbook) {
+                addMessage('bot', `Fresh conversation started for <strong>${currentWorkbook}</strong>.`, null, true);
+            } else {
+                addMessage('bot', 'Select a dataset to start a local conversation.', null, true);
+            }
             chatInput.focus();
         });
 
-        // Clear Chat
         clearChatBtn.addEventListener('click', () => {
             chatMessages.innerHTML = '';
-            if (currentWorkbook) {
-                addMessage('bot', '🧹 Chat cleared. Conversation history preserved on server.');
-            } else {
-                showEmptyState();
-            }
+            addMessage('bot', 'Chat cleared. You can continue asking new questions.');
         });
 
         applyTableBtn.addEventListener('click', applyTableSelection);
@@ -1069,11 +1070,9 @@
             }
         });
 
-        // Quick Actions
         document.querySelectorAll('.quick-action').forEach(btn => {
             btn.addEventListener('click', () => {
-                const query = btn.dataset.query;
-                chatInput.value = query;
+                chatInput.value = btn.dataset.query;
                 sendMessage();
             });
         });
@@ -1083,10 +1082,41 @@
             localModeBtn.classList.toggle('active', !useAIMode);
         }
 
+        function updateActiveScopeBadge() {
+            if (currentWorkbook) {
+                activeFileName.textContent = currentWorkbook.replace(/\.(xlsx|xls)$/, '');
+                activeFileBadge.style.display = 'flex';
+                return;
+            }
+            if (useAIMode) {
+                activeFileName.textContent = 'All datasets (Global)';
+                activeFileBadge.style.display = 'flex';
+            } else {
+                activeFileBadge.style.display = 'none';
+            }
+        }
+
+        function updateChatAvailability() {
+            const canChat = useAIMode || !!currentWorkbook;
+            chatInput.disabled = !canChat;
+            sendBtn.disabled = !canChat;
+            quickActions.style.display = canChat ? 'flex' : 'none';
+
+            if (useAIMode) {
+                chatInput.placeholder = currentWorkbook
+                    ? `Ask anything about ${currentWorkbook}...`
+                    : 'Ask anything across all loaded datasets...';
+            } else {
+                chatInput.placeholder = currentWorkbook
+                    ? `Ask focused questions about ${currentWorkbook}...`
+                    : 'Select a dataset to use Local mode...';
+            }
+        }
+
         function updateSourceLabel() {
             sourceLabel.textContent = activeTableName
                 ? `Source: ${activeTableName}`
-                : 'Source: PostgreSQL workbook store';
+                : 'Source: PostgreSQL schema tables';
         }
 
         function applyTableSelection() {
@@ -1098,14 +1128,12 @@
                 nextUrl.searchParams.delete('table_name');
             }
             window.history.replaceState({}, '', nextUrl.toString());
-            updateSourceLabel();
 
             currentWorkbook = null;
             document.querySelectorAll('.file-item').forEach(li => li.classList.remove('active'));
-            activeFileBadge.style.display = 'none';
-            quickActions.style.display = 'none';
-            chatInput.disabled = true;
-            sendBtn.disabled = true;
+            updateSourceLabel();
+            updateActiveScopeBadge();
+            updateChatAvailability();
             showEmptyState();
             loadWorkbooks();
         }
@@ -1116,33 +1144,33 @@
                 if (activeTableName) listUrl.searchParams.set('table_name', activeTableName);
                 const res = await fetch(listUrl.toString());
                 const data = await res.json();
-                if (!res.ok) {
-                    throw new Error(data.error || 'Failed to load files');
-                }
+                if (!res.ok) throw new Error(data.error || 'Failed to load files');
                 renderWorkbooks(Array.isArray(data.workbooks) ? data.workbooks : []);
             } catch (error) {
                 console.error('Error loading workbooks:', error);
                 emptyWorkbooks.style.display = 'block';
                 emptyWorkbooks.innerHTML = `<i class="fas fa-exclamation-circle"></i><p>${error.message}</p>`;
                 showNotification('Failed to load files', 'error');
+            } finally {
+                updateActiveScopeBadge();
+                updateChatAvailability();
             }
         }
 
         function renderWorkbooks(workbooks) {
             workbooksList.innerHTML = '';
-            
             if (workbooks.length === 0) {
                 emptyWorkbooks.style.display = 'block';
                 return;
             }
-            
             emptyWorkbooks.style.display = 'none';
+
             workbooks.forEach(wb => {
                 const li = document.createElement('li');
                 li.className = 'file-item';
                 li.dataset.workbook = wb;
                 li.innerHTML = `
-                    <div class="file-icon"><i class="fas fa-file-excel"></i></div>
+                    <div class="file-icon"><i class="fas fa-database"></i></div>
                     <span class="file-name">${wb}</span>
                 `;
                 li.addEventListener('click', () => selectWorkbook(wb, li));
@@ -1154,28 +1182,21 @@
             currentWorkbook = wb;
             document.querySelectorAll('.file-item').forEach(li => li.classList.remove('active'));
             element.classList.add('active');
-            
-            activeFileName.textContent = wb.replace(/\.(xlsx|xls)$/, '');
-            activeFileBadge.style.display = 'flex';
-            quickActions.style.display = 'flex';
-            
+            updateActiveScopeBadge();
+
             chatMessages.innerHTML = '';
             chatInput.disabled = true;
             sendBtn.disabled = true;
-            
-            addMessage('bot', `<i class="fas fa-cog fa-spin"></i> Loading <strong>${wb}</strong>... Analyzing data structure.`, null, true);
-            
+            addMessage('bot', `<i class="fas fa-cog fa-spin"></i> Loading <strong>${wb}</strong>...`, null, true);
+
             const selectUrl = new URL(`${API_BASE}/api/workbooks/${encodeURIComponent(wb)}/select`);
             if (activeTableName) selectUrl.searchParams.set('table_name', activeTableName);
             fetch(selectUrl.toString(), { method: 'POST' })
                 .then(res => res.json())
                 .then(data => {
-                    if (data.error) {
-                        throw new Error(data.error);
-                    }
+                    if (data.error) throw new Error(data.error);
                     chatMessages.innerHTML = '';
-                    chatInput.disabled = false;
-                    sendBtn.disabled = false;
+                    updateChatAvailability();
                     const history = Array.isArray(data.history) ? data.history : [];
                     if (history.length > 0) {
                         history.forEach((item) => {
@@ -1184,25 +1205,27 @@
                             if (item.role === 'assistant') addMessage('bot', item.content);
                         });
                     } else {
-                        addMessage('bot', `🎉 <strong>${wb}</strong> is ready! I've analyzed the data and built a semantic index. Ask me anything!`, null, true);
+                        addMessage('bot', `<strong>${wb}</strong> is ready. Ask your question.`, null, true);
                     }
                     chatInput.focus();
                 })
-                .catch(error => {
+                .catch(() => {
                     chatMessages.innerHTML = '';
-                    chatInput.disabled = false;
-                    sendBtn.disabled = false;
-                    addMessage('bot', `✅ Ready to query <strong>${wb}</strong>`, null, true);
+                    updateChatAvailability();
+                    addMessage('bot', `<strong>${wb}</strong> selected.`, null, true);
                 });
         }
 
         async function sendMessage() {
             const message = chatInput.value.trim();
-            if (!message || !currentWorkbook) return;
+            if (!message) return;
+            if (!useAIMode && !currentWorkbook) {
+                showNotification('Select a dataset first for Local mode.', 'warning');
+                return;
+            }
 
             addMessage('user', message);
             chatInput.value = '';
-
             const loadingEl = showLoading();
 
             try {
@@ -1211,40 +1234,31 @@
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
-                        workbook: currentWorkbook,
+                        workbook: useAIMode ? (currentWorkbook || '__all__') : currentWorkbook,
                         table_name: activeTableName || undefined,
                         message: message
                     })
                 });
-
                 const data = await res.json();
-                if (!res.ok || data.error) {
-                    throw new Error(data.error || `HTTP ${res.status}`);
-                }
+                if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
                 loadingEl.remove();
-                
                 addMessage('bot', data.response, data.source);
             } catch (error) {
                 loadingEl.remove();
-                addMessage('bot', `❌ Error: ${error.message}`);
+                addMessage('bot', `Error: ${error.message}`);
             }
         }
 
         function addMessage(sender, text, source = null, allowHtml = false) {
             const wrapper = document.createElement('div');
             wrapper.className = `message-wrapper ${sender}`;
-
             const container = document.createElement('div');
             container.className = 'message-container';
 
             const bubble = document.createElement('div');
             bubble.className = 'message-bubble';
-            if (allowHtml) {
-                bubble.innerHTML = text;
-            } else {
-                bubble.textContent = text;
-            }
-
+            if (allowHtml) bubble.innerHTML = text;
+            else bubble.textContent = text;
             container.appendChild(bubble);
 
             if (source && sender === 'bot') {
@@ -1257,7 +1271,6 @@
             wrapper.appendChild(container);
             chatMessages.appendChild(wrapper);
             chatMessages.scrollTop = chatMessages.scrollHeight;
-            
             return bubble;
         }
 
@@ -1285,7 +1298,7 @@
                         <i class="fas fa-comments"></i>
                     </div>
                     <h2>Welcome to DataMind</h2>
-                    <p>Select a data file from the sidebar to start analyzing your data with AI-powered intelligence</p>
+                    <p>Ask across all loaded datasets in AI mode, or select a file for focused Local mode analysis.</p>
                     <div class="features">
                         <div class="feature-card">
                             <i class="fas fa-search"></i>
@@ -1306,15 +1319,13 @@
 
         function showNotification(message, type = 'info') {
             console.log(`[${type.toUpperCase()}] ${message}`);
-            
-            if (currentWorkbook) {
-                const tempMsg = addMessage('bot', `<i class="fas fa-${type === 'error' ? 'exclamation-circle' : type === 'warning' ? 'exclamation-triangle' : 'info-circle'}"></i> ${message}`, null, true);
-                setTimeout(() => {
-                    if (tempMsg.parentElement && tempMsg.parentElement.parentElement) {
-                        tempMsg.parentElement.parentElement.style.opacity = '0.5';
-                    }
-                }, 3000);
-            }
+            const icon = type === 'error' ? 'exclamation-circle' : type === 'warning' ? 'exclamation-triangle' : 'info-circle';
+            const tempMsg = addMessage('bot', `<i class="fas fa-${icon}"></i> ${message}`, null, true);
+            setTimeout(() => {
+                if (tempMsg.parentElement && tempMsg.parentElement.parentElement) {
+                    tempMsg.parentElement.parentElement.style.opacity = '0.6';
+                }
+            }, 3000);
         }
     </script>
 </body>

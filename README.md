@@ -3,7 +3,7 @@
 FastAPI chatbot for querying Excel workbooks with:
 - Vector retrieval (FAISS + sentence-transformers)
 - Graph RAG enrichment
-- Ollama-based answer generation
+- .env-driven LLM provider (Azure OpenAI or Ollama fallback)
 - PostgreSQL-backed chat history
 
 ## Quick Start
@@ -29,7 +29,11 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 3. Install Ollama and pull a model
+### 3. Install LLM provider dependencies
+Azure OpenAI:
+- Set Azure credentials in `.env` (see below)
+
+Ollama fallback:
 ```bash
 ollama pull llama3.2:1b
 ```
@@ -40,7 +44,14 @@ Create `.env` in project root:
 # Required
 DATABASE_URL=postgresql+asyncpg://postgres:your_password@localhost:5432/med_chatbot
 
-# Optional
+# LLM provider (recommended: azure_openai)
+LLM_PROVIDER=azure_openai
+AZURE_OPENAI_ENDPOINT=
+AZURE_OPENAI_API_KEY=
+AZURE_OPENAI_API_DEPLOYMENT_NAME=
+AZURE_OPENAI_API_VERSION=2024-10-21
+
+# Optional fallback provider config
 OLLAMA_MODEL=llama3.2:1b
 VECTOR_MIN_SCORE=0.55
 GRAPH_MIN_SCORE=0.65
@@ -76,7 +87,7 @@ By default it reads from `FILE_SOURCE_TABLE` at startup (file-table preload).
 
 ### 6. Run the app
 ```bash
-uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
 App:
@@ -115,7 +126,7 @@ App:
 2. Startup preloads only file-table records from `FILE_SOURCE_TABLE`; relational tables are lazy-loaded on request.
 3. `/chat` classifies query and checks cache.
 4. If needed, it builds context from deterministic logic + vector + graph.
-5. Ollama generates response.
+5. The configured LLM provider generates response.
 6. Turn is stored in PostgreSQL table `chat_messages`.
 
 ## Project structure
@@ -146,7 +157,14 @@ Med_Chatbot/
 ### `DATABASE_URL is not set`
 Set `DATABASE_URL` in `.env` and restart app.
 
-### Ollama connection/model errors
+### Azure OpenAI config errors
+- Ensure `.env` contains:
+  - `LLM_PROVIDER=azure_openai`
+  - `AZURE_OPENAI_ENDPOINT`
+  - `AZURE_OPENAI_API_KEY`
+  - `AZURE_OPENAI_API_DEPLOYMENT_NAME`
+
+### Ollama connection/model errors (only if using Ollama)
 - Start Ollama: `ollama serve`
 - Check model: `ollama list`
 - Pull model if missing: `ollama pull llama3.2:1b`
@@ -154,3 +172,10 @@ Set `DATABASE_URL` in `.env` and restart app.
 ### No workbooks detected
 - Ensure table `workbook_files` has rows with valid `.xlsx`/`.xls` names and binary `file_data`
 - Confirm app can connect to PostgreSQL and startup preload has no parse errors
+
+# bash
+python -c "from sentence_transformers import SentenceTransformer; m=SentenceTransformer('all-MiniLM-L6-v2'); m.save('models/all-MiniLM-L6-v2')"
+
+# update in .env
+EMBEDDING_MODEL_PATH=models/all-MiniLM-L6-v2
+EMBEDDING_LOCAL_ONLY=true

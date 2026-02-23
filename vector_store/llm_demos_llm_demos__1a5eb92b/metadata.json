@@ -1,0 +1,6 @@
+{
+  "workbook": "llm_demos:llm_demos",
+  "num_chunks": 118,
+  "embedding_model": "models/all-MiniLM-L6-v2",
+  "embedding_dim": 384
+}

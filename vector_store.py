@@ -5,6 +5,8 @@ Vector Store for Excel Data using FAISS and Sentence Transformers
 import os
 import json
 import pickle
+import re
+import hashlib
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 import numpy as np
@@ -36,7 +38,7 @@ class VectorStore:
         self,
         store_dir: str = "vector_store",
         embedding_model: str = "all-MiniLM-L6-v2",
-        chunk_size: int = 500
+        chunk_size: int = 300
     ):
         """
         Initialize the vector store.
@@ -74,8 +76,31 @@ class VectorStore:
     
     def _get_workbook_path(self, workbook_name: str) -> Path:
         """Get the storage path for a workbook's index."""
-        safe_name = workbook_name.replace('.xlsx', '').replace('.xls', '')
+        base = workbook_name.replace('.xlsx', '').replace('.xls', '').strip()
+        safe_name = re.sub(r'[^A-Za-z0-9._-]+', '_', base).strip('._-')
+        if not safe_name:
+            safe_name = "dataset"
+        digest = hashlib.md5(base.encode('utf-8')).hexdigest()[:8]
+        safe_name = f"{safe_name}__{digest}"
         return self.store_dir / safe_name
+
+    @staticmethod
+    def _cell_to_text(value: Any) -> str:
+        """Normalize any dataframe cell (including JSON-like) to stable text."""
+        if value is None:
+            return ""
+        try:
+            missing = pd.isna(value)
+            if isinstance(missing, (bool, np.bool_)) and bool(missing):
+                return ""
+        except Exception:
+            pass
+        if isinstance(value, (dict, list, tuple, set)):
+            try:
+                return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).strip()
+            except Exception:
+                return str(value).strip()
+        return str(value).strip()
     
     def _load_all_indices(self):
         """Load all existing indices from disk."""
@@ -89,7 +114,15 @@ class VectorStore:
                 
                 if index_file.exists() and chunks_file.exists() and FAISS_AVAILABLE:
                     try:
-                        workbook_name = folder.name + ".xlsx"
+                        workbook_name = folder.name
+                        meta_file = folder / "metadata.json"
+                        if meta_file.exists():
+                            try:
+                                with open(meta_file, 'r', encoding='utf-8') as mf:
+                                    meta = json.load(mf)
+                                    workbook_name = str(meta.get("workbook") or workbook_name)
+                            except Exception:
+                                pass
                         self.indices[workbook_name] = faiss.read_index(str(index_file))
                         with open(chunks_file, 'rb') as f:
                             self.chunks[workbook_name] = pickle.load(f)
@@ -114,9 +147,9 @@ class VectorStore:
                 # Create a readable text representation of the row
                 row_parts = []
                 for col in columns:
-                    val = row[col]
-                    if pd.notna(val) and str(val).strip():
-                        row_parts.append(f"{col}: {val}")
+                    val_text = self._cell_to_text(row[col])
+                    if val_text:
+                        row_parts.append(f"{col}: {val_text}")
                 
                 if not row_parts:
                     continue

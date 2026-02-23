@@ -20,6 +20,7 @@ class GraphRAGManager:
         self.index_dir = Path(index_dir)
         self.index_dir.mkdir(parents=True, exist_ok=True)
         self.chunk_size = chunk_size
+        self.max_values_per_column = 40
         self.graphs: Dict[str, nx.DiGraph] = {}
         self.embedder = None
         self.global_graph_name = "__global_graph__"
@@ -105,6 +106,48 @@ class GraphRAGManager:
             entities.append({"type": "DATE", "value": date})
         
         return entities
+
+    def _prioritize_unique_values(self, values: List[str], limit: Optional[int] = None) -> List[str]:
+        """
+        Keep unique values with priority for entity-like tokens (e.g., ACR50, DAS28),
+        then fill remaining slots by first appearance order.
+        """
+        max_items = limit or self.max_values_per_column
+        if not values:
+            return []
+
+        seen: Set[str] = set()
+        uniq: List[str] = []
+        for v in values:
+            s = str(v).strip()
+            if not s or s in seen:
+                continue
+            seen.add(s)
+            uniq.append(s)
+
+        # Prioritize medical/entity codes and concise label values.
+        code_like = [
+            v for v in uniq
+            if re.search(r"\b[a-z]{2,}\d{1,4}\b", v.lower())
+            or re.search(r"\b[a-z]{2,}\-\d{1,4}\b", v.lower())
+            or (len(v) <= 24 and re.search(r"[a-zA-Z]", v) and re.search(r"\d", v))
+        ]
+
+        ordered: List[str] = []
+        used: Set[str] = set()
+        for v in code_like:
+            if v not in used:
+                ordered.append(v)
+                used.add(v)
+                if len(ordered) >= max_items:
+                    return ordered
+        for v in uniq:
+            if v in used:
+                continue
+            ordered.append(v)
+            if len(ordered) >= max_items:
+                break
+        return ordered
 
     def extract_query_entities(self, query: str, max_entities: int = 8) -> List[str]:
         """
@@ -220,7 +263,7 @@ class GraphRAGManager:
                             val_str = self._normalize_value_text(val, max_chars=100)
                             if val_str:
                                 normalized_vals.append(val_str)
-                        unique_vals = list(dict.fromkeys(normalized_vals))[:15]  # Max 15 values per column
+                        unique_vals = self._prioritize_unique_values(normalized_vals, limit=self.max_values_per_column)
                         for val_str in unique_vals:
                             val_id = self._value_node_id(col_id, val_str)
                             G.add_node(
