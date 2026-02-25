@@ -108,6 +108,8 @@ GLOBAL_EXACT_SAMPLE_ROWS = int(os.getenv("GLOBAL_EXACT_SAMPLE_ROWS", "3"))
 GLOBAL_EXACT_TOP_VALUES = int(os.getenv("GLOBAL_EXACT_TOP_VALUES", "6"))
 GLOBAL_EXACT_MAX_LINES = int(os.getenv("GLOBAL_EXACT_MAX_LINES", "24"))
 AUTO_SCHEMA_WATCH_SECONDS = int(os.getenv("AUTO_SCHEMA_WATCH_SECONDS", "120"))
+SCHEMA_TABLE_LIST_RETRIES = int(os.getenv("SCHEMA_TABLE_LIST_RETRIES", "3"))
+SCHEMA_TABLE_RETRY_DELAY_SECONDS = float(os.getenv("SCHEMA_TABLE_RETRY_DELAY_SECONDS", "1.0"))
 DEFAULT_FILE_SOURCE_TABLE = os.getenv("FILE_SOURCE_TABLE", "workbook_files")
 DB_SCHEMA = os.getenv("SCHEMA", "clinical_lilly")
 
@@ -218,6 +220,30 @@ def load_workbook_bytes(file_name: str, file_data: bytes) -> Dict[str, pd.DataFr
     xls = pd.ExcelFile(stream, engine=engine)
     return {sheet: pd.read_excel(xls, sheet_name=sheet, engine=engine) for sheet in xls.sheet_names}
 
+
+def is_transient_db_error(exc: Exception) -> bool:
+    """Heuristic check for transient network/database connectivity failures."""
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+
+    message = str(exc).lower()
+    transient_markers = (
+        "winerror 121",
+        "semaphore timeout period has expired",
+        "connection reset",
+        "connection aborted",
+        "connection refused",
+        "connection is closed",
+        "could not connect",
+        "broken pipe",
+        "network is unreachable",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "timed out",
+        "timeout",
+    )
+    return any(marker in message for marker in transient_markers)
+
 async def list_table_columns(table_name: str) -> List[str]:
     if not is_valid_identifier(table_name):
         raise ValueError("Invalid table name")
@@ -239,20 +265,38 @@ async def list_table_columns(table_name: str) -> List[str]:
 
 async def list_schema_tables() -> List[str]:
     """List all base tables in configured schema."""
-    async with SessionLocal() as session:
-        result = await session.execute(
-            text(
-                """
-                SELECT table_name
-                FROM information_schema.tables
-                WHERE table_schema = :schema_name
-                  AND table_type = 'BASE TABLE'
-                ORDER BY table_name
-                """
-            ),
-            {"schema_name": DB_SCHEMA},
-        )
-        return [row[0] for row in result.all()]
+    max_attempts = max(1, SCHEMA_TABLE_LIST_RETRIES)
+    for attempt in range(1, max_attempts + 1):
+        try:
+            async with SessionLocal() as session:
+                result = await session.execute(
+                    text(
+                        """
+                        SELECT table_name
+                        FROM information_schema.tables
+                        WHERE table_schema = :schema_name
+                          AND table_type = 'BASE TABLE'
+                        ORDER BY table_name
+                        """
+                    ),
+                    {"schema_name": DB_SCHEMA},
+                )
+                return [row[0] for row in result.all()]
+        except Exception as e:
+            is_last_attempt = attempt >= max_attempts
+            if is_last_attempt or not is_transient_db_error(e):
+                raise
+
+            # Dispose pooled connections before retrying to avoid stale sockets.
+            await engine.dispose()
+            delay = SCHEMA_TABLE_RETRY_DELAY_SECONDS * attempt
+            print(
+                f"Schema table listing retry {attempt}/{max_attempts - 1} "
+                f"after transient DB error: {e}"
+            )
+            await asyncio.sleep(delay)
+
+    return []
 
 
 async def resolve_file_columns(table_name: str) -> Tuple[str, str]:
@@ -455,6 +499,89 @@ def normalize_cell_text(value: Any) -> str:
     if is_missing_cell(value):
         return ""
     return str(value).strip()
+
+
+def truncate_text_at_boundary(text: str, limit: int) -> str:
+    """Trim text at a natural boundary to avoid broken mid-token snippets."""
+    value = clean(text)
+    if limit <= 0 or len(value) <= limit:
+        return value
+
+    suffix = " ..."
+    budget = max(1, limit - len(suffix))
+    min_keep = max(1, int(limit * 0.6))
+    split_idx = value.rfind(" | ", 0, budget + 1)
+    if split_idx >= min_keep:
+        return value[:split_idx].rstrip() + suffix
+
+    split_idx = value.rfind(" ", 0, budget + 1)
+    if split_idx >= min_keep:
+        return value[:split_idx].rstrip() + suffix
+
+    return value[:budget].rstrip() + suffix
+
+
+def trim_prompt_text(text: str, limit: int) -> str:
+    """Trim prompt context without cutting through structured lines/tokens."""
+    value = clean(text)
+    if limit <= 0 or len(value) <= limit:
+        return value
+
+    min_keep = max(1, int(limit * 0.6))
+    split_idx = value.rfind("\n", 0, limit + 1)
+    if split_idx >= min_keep:
+        return value[:split_idx].rstrip()
+
+    split_idx = value.rfind(" | ", 0, limit + 1)
+    if split_idx >= min_keep:
+        return value[:split_idx].rstrip()
+
+    split_idx = value.rfind(" ", 0, limit + 1)
+    if split_idx >= min_keep:
+        return value[:split_idx].rstrip()
+
+    return value[:limit].rstrip()
+
+
+def compact_vector_hit_text(hit: Dict[str, Any], query: str, limit: int) -> str:
+    """
+    Build a compact vector snippet without mid-value truncation.
+    Prefers query-relevant row_data fields when available.
+    """
+    raw_text = clean(str(hit.get("text", "")))
+    row_data = hit.get("row_data")
+    if not isinstance(row_data, dict) or not row_data:
+        return truncate_text_at_boundary(raw_text, limit)
+
+    query_terms = [t for t in normalize_text(query).split() if len(t) >= 3]
+    if not query_terms:
+        return truncate_text_at_boundary(raw_text, limit)
+
+    scored: List[Tuple[int, int, str]] = []
+    for idx, (col, val) in enumerate(row_data.items()):
+        val_text = normalize_cell_text(val)
+        if not val_text:
+            continue
+        col_text = str(col)
+        col_norm = normalize_text(col_text)
+        val_norm = normalize_text(val_text)
+        score = 0
+        for term in query_terms:
+            if term in col_norm:
+                score += 3
+            elif term in val_norm:
+                score += 1
+        if score <= 0:
+            continue
+        scored.append((score, idx, f"{col_text}: {val_text}"))
+
+    if not scored:
+        return truncate_text_at_boundary(raw_text, limit)
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    selected_parts = [part for _, _, part in scored[:3]]
+    joined = " | ".join(selected_parts)
+    return truncate_text_at_boundary(joined, limit)
 
 
 def normalized_non_empty_text_series(series: pd.Series) -> pd.Series:
@@ -908,6 +1035,196 @@ def classify_query(message: str, sheets: Dict[str, pd.DataFrame]) -> str:
     return "data"
 
 
+def is_ambiguous_followup_query(message: str) -> bool:
+    """Detect short follow-up turns that depend on previous query context."""
+    msg = normalize_text(message)
+    if not msg:
+        return False
+    if is_explicit_data_request(msg):
+        return False
+    if re.search(r"\b(rows?|records?|entries?|columns?|fields?|schema|sheet|sheets)\b", msg):
+        return False
+    followup_patterns = (
+        r"^(all|everything)$",
+        r"^all of (them|those|it|these)$",
+        r"^(all details|all info|all information|all fields)$",
+        r"^(same|same thing|same one)$",
+        r"^(what about (them|those|it|this))$",
+    )
+    return any(re.fullmatch(p, msg) for p in followup_patterns)
+
+
+def extract_followup_anchors(text: str, max_items: int = 3) -> List[str]:
+    """Extract stable entity anchors (codes/IDs/quoted terms) from prior turns."""
+    raw = clean(text)
+    if not raw:
+        return []
+
+    anchors: List[str] = []
+    seen = set()
+
+    def add(anchor: str) -> None:
+        a = str(anchor).strip()
+        if not a:
+            return
+        key = a.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        anchors.append(a)
+
+    # Quoted phrases.
+    for m in re.findall(r'"([^"]+)"|\'([^\']+)\'', raw):
+        phrase = next((x for x in m if x), "").strip()
+        if len(phrase) >= 3:
+            add(phrase)
+        if len(anchors) >= max_items:
+            return anchors
+
+    # Code-like entities such as KPL-404-C211.
+    for token in re.findall(r"\b[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)+\b", raw):
+        if any(ch.isdigit() for ch in token):
+            add(token)
+        if len(anchors) >= max_items:
+            return anchors
+
+    # ID patterns such as study_id: 606.
+    for m in re.findall(r"\b(?:id|study[_ ]?id|ref[_ ]?id)\s*[:=]?\s*([A-Za-z0-9_-]+)\b", raw, flags=re.IGNORECASE):
+        add(m)
+        if len(anchors) >= max_items:
+            return anchors
+
+    return anchors
+
+
+def resolve_followup_query(query: str, history: List[Dict[str, str]]) -> Tuple[str, Optional[str]]:
+    """
+    Expand ambiguous follow-up queries using the previous user turn anchor.
+    Returns (effective_query, anchor_used).
+    """
+    if not is_ambiguous_followup_query(query):
+        return query, None
+
+    previous_user_turn = ""
+    for turn in reversed(history):
+        if str(turn.get("role", "")).strip().lower() == "user":
+            content = clean(turn.get("content", ""))
+            if content and normalize_text(content) != normalize_text(query):
+                previous_user_turn = content
+                break
+
+    if not previous_user_turn:
+        return query, None
+
+    anchors = extract_followup_anchors(previous_user_turn, max_items=2)
+    if not anchors:
+        return query, None
+
+    anchor = anchors[0]
+    msg = normalize_text(query)
+    if msg in {"all", "everything", "all of them", "all of those", "all of it", "all of these"}:
+        return (
+            "For "
+            f"{anchor}, list all available details from dataset context, including trial acronym/title, "
+            "sponsor, treatment arms, outcomes, inclusion/exclusion criteria, and related IDs.",
+            anchor,
+        )
+    return f"{query} for {anchor}", anchor
+
+
+def dataset_label(dataset_id: str) -> str:
+    """Human-readable dataset label from dataset key."""
+    ds = str(dataset_id or "").strip()
+    if ":" in ds:
+        return ds.split(":", 1)[1]
+    return ds or "dataset"
+
+
+def build_scope_sheets_index(dataset_ids: List[str], max_datasets: int = 4, max_sheets_per_dataset: int = 2) -> Dict[str, pd.DataFrame]:
+    """Collect a lightweight sheet map for scope/schema checks in global mode."""
+    scoped: Dict[str, pd.DataFrame] = {}
+    for ds in dataset_ids[:max_datasets]:
+        ds_sheets = workbooks.get(ds) or {}
+        if not ds_sheets:
+            continue
+        ds_label = dataset_label(ds)
+        added = 0
+        for sheet_name, df in ds_sheets.items():
+            key = str(sheet_name)
+            if key in scoped:
+                key = f"{sheet_name}_{ds_label}"
+            scoped[key] = df
+            added += 1
+            if added >= max_sheets_per_dataset:
+                break
+    return scoped
+
+
+def should_return_data_scope_guidance(message: str, sheets: Dict[str, pd.DataFrame]) -> bool:
+    """
+    Detect clearly out-of-scope topical prompts (e.g., weather/news) for data-only guidance.
+    Keeps data-oriented prompts on existing retrieval paths.
+    """
+    msg = normalize_text(message)
+    if not msg:
+        return False
+
+    if query_mentions_schema(msg, sheets):
+        return False
+    if is_explicit_data_request(msg) or has_data_hint_terms(msg):
+        return False
+
+    words = set(msg.split())
+    if words & GENERAL_TOPIC_TERMS:
+        return True
+    return False
+
+
+def build_data_scope_guidance_response(
+    query: str,
+    dataset_ids: List[str],
+    sheets: Dict[str, pd.DataFrame],
+) -> str:
+    """Polite response for queries outside currently loaded dataset scope."""
+    msg = normalize_text(query)
+    words = msg.split()
+    topic = next((w for w in words if w in GENERAL_TOPIC_TERMS), "general-knowledge")
+
+    labels: List[str] = []
+    seen_labels = set()
+    for ds in dataset_ids:
+        label = dataset_label(ds)
+        if label in seen_labels:
+            continue
+        seen_labels.add(label)
+        labels.append(label)
+        if len(labels) >= 5:
+            break
+    dataset_preview = ", ".join(labels) if labels else "No datasets are currently loaded."
+
+    sample_lines: List[str] = []
+    for sheet_name, df in sheets.items():
+        cols = [str(c) for c in list(df.columns)[:6]]
+        if not cols:
+            continue
+        sample_lines.append(f"{sheet_name}: {', '.join(cols)}")
+        if len(sample_lines) >= 2:
+            break
+    field_preview = " | ".join(sample_lines) if sample_lines else "Use 'show columns' to inspect available fields."
+
+    return (
+        f"I can help with questions grounded in the loaded datasets, but I cannot directly answer this {topic} request.\n"
+        "Why: this chatbot answers from dataset content and does not use live external feeds (for example weather/news APIs).\n"
+        f"Available datasets: {dataset_preview}\n"
+        f"Example fields I can analyze: {field_preview}\n"
+        "Try asking:\n"
+        "1. show columns in <dataset>\n"
+        "2. find <field> for study_id <id>\n"
+        "3. filter rows where <column> = <value>\n"
+        "If you share external data in a table/file, I can analyze it for you."
+    )
+
+
 async def get_recent_history(workbook: str, limit: int = MAX_HISTORY * 2) -> List[Dict[str, str]]:
     """Fetch recent workbook conversation history from PostgreSQL."""
     async with SessionLocal() as session:
@@ -1063,18 +1380,21 @@ def _chat_azure(messages: List[Dict[str, str]], temperature: float, max_tokens: 
 
     response = call_with_compat(base_kwargs)
     text = _extract_chat_completion_text(response)
-    if text:
-        return text
     finish_reason = ""
     try:
         finish_reason = str(getattr(response.choices[0], "finish_reason", "")).lower()
     except Exception:
         finish_reason = ""
+    if text and finish_reason != "length":
+        return text
     if finish_reason == "length":
         retry_messages = list(messages) + [
             {
                 "role": "system",
-                "content": "Return only the final answer in under 8 concise lines. Do not include analysis preface.",
+                "content": (
+                    "Return only the final complete answer in under 8 concise lines. "
+                    "Do not end mid-sentence and do not include analysis preface."
+                ),
             }
         ]
         retry_kwargs = dict(base_kwargs)
@@ -1087,10 +1407,14 @@ def _chat_azure(messages: List[Dict[str, str]], temperature: float, max_tokens: 
         retry_text = _extract_chat_completion_text(retry_response)
         if retry_text:
             return retry_text
+        if text:
+            return text
         return (
             "The model exhausted completion tokens before producing visible text. "
             "Please retry with a more specific question."
         )
+    if text:
+        return text
     return "The configured model returned no text output. Please retry or switch deployment/model settings."
 
 
@@ -1355,7 +1679,7 @@ async def ask_llm(context: str, question: str, workbook: str) -> str:
             if content:
                 messages.append({"role": role, "content": content})
 
-        context_text = clean(context)[:MAX_LLM_CONTEXT_CHARS]
+        context_text = trim_prompt_text(context, MAX_LLM_CONTEXT_CHARS)
         messages.append({"role": "user", "content": f"WORKBOOK DATA CONTEXT:\n{context_text}\n\nQuestion: {question}"})
         num_predict = DATA_NUM_PREDICT_LARGE if wants_large_output(question) else DATA_NUM_PREDICT
 
@@ -1368,7 +1692,7 @@ async def ask_llm(context: str, question: str, workbook: str) -> str:
         exhausted = "exhausted completion tokens" in low or "hit its completion-token limit" in low
         no_output = "returned no text output" in low
         if exhausted or no_output:
-            retry_context = context_text[:MAX_LLM_RETRY_CONTEXT_CHARS]
+            retry_context = trim_prompt_text(context_text, MAX_LLM_RETRY_CONTEXT_CHARS)
             retry_messages = [
                 {
                     "role": "system",
@@ -1909,7 +2233,7 @@ def build_global_context(dataset_ids: List[str], query: str) -> Tuple[str, str]:
             for hit in vector_hits:
                 score = float(hit.get("score", 0.0))
                 ds = hit.get("dataset_id", "")
-                text = str(hit.get("text", ""))[:VECTOR_SNIPPET_CHARS]
+                text = compact_vector_hit_text(hit, query, VECTOR_SNIPPET_CHARS)
                 ctx.append(f"[dataset={ds} score={score:.2f}] {text}")
 
     if not methods:
@@ -2052,9 +2376,13 @@ async def chat(request: ChatRequest):
         return {"response": "Please enter a question.", "source": "Validation"}
 
     route_steps: List[str] = []
-    semantic_query = apply_query_synonyms(query)
+    history = await get_recent_history(dataset_id, limit=MAX_HISTORY * 4)
+    effective_query, followup_anchor = resolve_followup_query(query, history)
+    semantic_query = apply_query_synonyms(effective_query)
     mode = "global_rag_pipeline"
     route_steps.append("pipeline:global_graph+vector")
+    if followup_anchor:
+        route_steps.append(f"followup:anchored:{followup_anchor}")
     signature = "global"
     cache_id = cache_key(dataset_id, semantic_query, mode, signature)
     if cache_id in cache:
@@ -2066,6 +2394,15 @@ async def chat(request: ChatRequest):
     dataset_ids = await get_global_dataset_ids_cached()
     if not dataset_ids:
         return {"response": "No datasets are available to query.", "source": "GlobalRAG"}
+
+    scope_sheets = build_scope_sheets_index(dataset_ids)
+    if should_return_data_scope_guidance(semantic_query, scope_sheets):
+        answer = build_data_scope_guidance_response(query, dataset_ids, scope_sheets)
+        set_cache(cache_id, answer)
+        await remember_turn(dataset_id, query, answer)
+        route_steps.append("fallback:data_scope_guidance")
+        log_route_decision(dataset_id, query, route_steps)
+        return {"response": answer, "source": "Guidance (Data Scope)"}
 
     context, methods = build_global_context(dataset_ids, semantic_query)
     if not clean(context):
@@ -2102,15 +2439,22 @@ async def chat_local(request: ChatRequest):
     if not query:
         return {"response": "Please enter a question.", "source": "Validation"}
 
-    deterministic_answer, deterministic_method = deterministic_data_answer(sheets, query)
+    history = await get_recent_history(dataset_id, limit=MAX_HISTORY * 4)
+    effective_query, _ = resolve_followup_query(query, history)
+
+    if should_return_data_scope_guidance(effective_query, sheets):
+        guidance = build_data_scope_guidance_response(query, [dataset_id], sheets)
+        return {"response": guidance, "source": "Local (Data Scope Guidance)"}
+
+    deterministic_answer, deterministic_method = deterministic_data_answer(sheets, effective_query)
     if deterministic_answer:
         return {"response": deterministic_answer, "source": f"Local ({deterministic_method})"}
 
-    context, methods = build_context(sheets, query, dataset_id)
+    context, methods = build_context(sheets, effective_query, dataset_id)
     if context:
         lines = [line.strip() for line in context.split('\n') if line.strip() and ":" in line]
         if lines:
-            local_line_limit = 120 if wants_large_output(query) else 12
+            local_line_limit = 120 if wants_large_output(effective_query) else 12
             return {"response": "\n".join(lines[:local_line_limit]), "source": f"Local ({methods})"}
 
     return {"response": "No strong local match found. Try AI mode.", "source": "Local Search"}

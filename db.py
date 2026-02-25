@@ -43,7 +43,19 @@ def resolve_database_url() -> str:
 
 DATABASE_URL = resolve_database_url()
 
-engine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
+DB_CONNECT_TIMEOUT_SECONDS = float(env_value("DB_CONNECT_TIMEOUT_SECONDS", "10") or "10")
+DB_COMMAND_TIMEOUT_SECONDS = float(env_value("DB_COMMAND_TIMEOUT_SECONDS", "30") or "30")
+DB_POOL_RECYCLE_SECONDS = int(env_value("DB_POOL_RECYCLE_SECONDS", "300") or "300")
+
+engine = create_async_engine(
+    DATABASE_URL,
+    pool_pre_ping=True,
+    pool_recycle=DB_POOL_RECYCLE_SECONDS,
+    connect_args={
+        "timeout": DB_CONNECT_TIMEOUT_SECONDS,
+        "command_timeout": DB_COMMAND_TIMEOUT_SECONDS,
+    },
+)
 SessionLocal = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
 Base = declarative_base()
 
