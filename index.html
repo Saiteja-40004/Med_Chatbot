@@ -920,6 +920,9 @@
                     <button id="clearChatBtn" class="header-btn clear">
                         <i class="fas fa-eraser"></i> Clear
                     </button>
+                    <button id="clearCacheBtn" class="header-btn">
+                        <i class="fas fa-broom"></i> Clear Cache
+                    </button>
                     <div class="mode-toggle">
                         <button id="aiModeBtn" class="mode-btn active">
                             <i class="fas fa-robot"></i> AI
@@ -997,6 +1000,7 @@
         const localModeBtn = document.getElementById('localModeBtn');
         const newChatBtn = document.getElementById('newChatBtn');
         const clearChatBtn = document.getElementById('clearChatBtn');
+        const clearCacheBtn = document.getElementById('clearCacheBtn');
         const quickActions = document.getElementById('quickActions');
         const tableNameInput = document.getElementById('tableNameInput');
         const applyTableBtn = document.getElementById('applyTableBtn');
@@ -1060,6 +1064,17 @@
         clearChatBtn.addEventListener('click', () => {
             chatMessages.innerHTML = '';
             addMessage('bot', 'Chat cleared. You can continue asking new questions.');
+        });
+
+        clearCacheBtn.addEventListener('click', async () => {
+            try {
+                const res = await fetch(`${API_BASE}/api/cache`, { method: 'DELETE' });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+                showNotification('Server cache cleared.');
+            } catch (error) {
+                showNotification(`Failed to clear cache: ${error.message}`, 'error');
+            }
         });
 
         applyTableBtn.addEventListener('click', applyTableSelection);

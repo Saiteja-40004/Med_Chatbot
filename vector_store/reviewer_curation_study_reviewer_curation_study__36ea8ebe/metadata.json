@@ -1,0 +1,6 @@
+{
+  "workbook": "reviewer_curation_study:reviewer_curation_study",
+  "num_chunks": 18,
+  "embedding_model": "models/all-MiniLM-L6-v2",
+  "embedding_dim": 384
+}

@@ -12,6 +12,7 @@ import os
 import io
 import asyncio
 import time
+from difflib import SequenceMatcher
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, FileResponse
@@ -32,7 +33,13 @@ from models import ChatMessage
 # Import RAG modules
 from vector_store import get_vector_store
 from graph_rag_utils import GraphRAGManager, format_graph_context
-from exact_engine import detect_query_intent, answer_exact_intent
+from exact_engine import detect_query_intent, answer_exact_intent, best_id_column
+from chat_quality import (
+    parse_evidence_lines,
+    context_to_fast_answer,
+    compute_confidence,
+    score_answer_accuracy,
+)
 
 load_dotenv()
 
@@ -110,6 +117,11 @@ GLOBAL_EXACT_MAX_LINES = int(os.getenv("GLOBAL_EXACT_MAX_LINES", "24"))
 AUTO_SCHEMA_WATCH_SECONDS = int(os.getenv("AUTO_SCHEMA_WATCH_SECONDS", "120"))
 SCHEMA_TABLE_LIST_RETRIES = int(os.getenv("SCHEMA_TABLE_LIST_RETRIES", "3"))
 SCHEMA_TABLE_RETRY_DELAY_SECONDS = float(os.getenv("SCHEMA_TABLE_RETRY_DELAY_SECONDS", "1.0"))
+CHAT_MAX_LATENCY_SECONDS = float(os.getenv("CHAT_MAX_LATENCY_SECONDS", "5.0"))
+CHAT_LLM_TIMEOUT_SECONDS = float(os.getenv("CHAT_LLM_TIMEOUT_SECONDS", "3.8"))
+GLOBAL_CONTEXT_TIMEOUT_SECONDS = float(os.getenv("GLOBAL_CONTEXT_TIMEOUT_SECONDS", "2.0"))
+QUERY_REWRITE_TIMEOUT_SECONDS = float(os.getenv("QUERY_REWRITE_TIMEOUT_SECONDS", "0.8"))
+MAX_LOADED_DATASETS = int(os.getenv("MAX_LOADED_DATASETS", "80"))
 DEFAULT_FILE_SOURCE_TABLE = os.getenv("FILE_SOURCE_TABLE", "workbook_files")
 DB_SCHEMA = os.getenv("SCHEMA", "clinical_lilly")
 
@@ -128,6 +140,7 @@ global_dataset_ids_cache: List[str] = []
 global_dataset_cache_ts: float = 0.0
 global_dataset_refresh_task: Optional[asyncio.Task] = None
 global_rank_cache: Dict[str, Tuple[float, List[str]]] = {}
+dataset_access_ts: Dict[str, float] = {}
 reindex_task: Optional[asyncio.Task] = None
 reindex_state: Dict[str, Any] = {
     "running": False,
@@ -174,7 +187,21 @@ class ChatResponse(BaseModel):
     answer: str
     workbook: str
     sheet: Optional[str] = None
-    sources: Optional[List[str]] = None   
+    sources: Optional[List[str]] = None
+
+
+class AccuracyCheckRequest(BaseModel):
+    expected: str
+    predicted: str
+
+
+class AccuracyBenchmarkItem(BaseModel):
+    expected: str
+    predicted: str
+
+
+class AccuracyBenchmarkRequest(BaseModel):
+    items: List[AccuracyBenchmarkItem]
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # UTILITY FUNCTIONS
@@ -201,6 +228,31 @@ def dataset_key(table_name: str, workbook: str) -> str:
     return f"{table_name}:{workbook}"
 
 
+def touch_dataset_access(dataset_id: str) -> None:
+    """Track most-recently-used datasets for bounded in-memory footprint."""
+    if not dataset_id:
+        return
+    dataset_access_ts[dataset_id] = time.time()
+
+
+def enforce_workbook_memory_limit(protected: Optional[List[str]] = None) -> None:
+    """Evict least-recently-used datasets when in-memory cache exceeds target."""
+    if MAX_LOADED_DATASETS <= 0:
+        return
+    protected_ids = set(protected or [])
+    while len(workbooks) > MAX_LOADED_DATASETS:
+        candidates = [
+            (dataset_access_ts.get(ds, 0.0), ds)
+            for ds in workbooks.keys()
+            if ds not in protected_ids
+        ]
+        if not candidates:
+            break
+        _, evict_ds = min(candidates, key=lambda item: item[0])
+        workbooks.pop(evict_ds, None)
+        dataset_access_ts.pop(evict_ds, None)
+
+
 def pick_column(columns: List[str], candidates: List[str]) -> Optional[str]:
     lower_map = {col.lower(): col for col in columns}
     for candidate in candidates:
@@ -225,25 +277,7 @@ def is_transient_db_error(exc: Exception) -> bool:
     """Heuristic check for transient network/database connectivity failures."""
     if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
         return True
-
-    message = str(exc).lower()
-    transient_markers = (
-        "winerror 121",
-        "semaphore timeout period has expired",
-        "connection reset",
-        "connection aborted",
-        "connection refused",
-        "connection is closed",
-        "could not connect",
-        "broken pipe",
-        "network is unreachable",
-        "temporary failure in name resolution",
-        "name or service not known",
-        "timed out",
-        "timeout",
-    )
-    return any(marker in message for marker in transient_markers)
-
+    
 async def list_table_columns(table_name: str) -> List[str]:
     if not is_valid_identifier(table_name):
         raise ValueError("Invalid table name")
@@ -297,7 +331,6 @@ async def list_schema_tables() -> List[str]:
             await asyncio.sleep(delay)
 
     return []
-
 
 async def resolve_file_columns(table_name: str) -> Tuple[str, str]:
     """Resolve name/file_data columns for a source table."""
@@ -469,6 +502,15 @@ QUERY_SYNONYMS: Dict[str, str] = {
     "sheet": "table",
     "about": "summary",
     "mean percentage": "outcome value",
+}
+
+COLUMN_ALIAS_HINTS: Dict[str, List[str]] = {
+    "id": ["identifier", "code", "ref", "reference", "number", "key"],
+    "date": ["day", "time", "timestamp", "month", "year"],
+    "name": ["title", "label", "description"],
+    "count": ["total", "n", "frequency"],
+    "value": ["amount", "score", "metric", "measure"],
+    "status": ["state", "flag", "condition"],
 }
 
 
@@ -756,6 +798,53 @@ def should_use_deterministic(query: str, method: Optional[str]) -> bool:
     return False
 
 
+def should_use_global_deterministic_fastpath(query: str) -> bool:
+    """
+    Strict gate for global deterministic fast-path.
+    Use only for explicit record/column operations.
+    """
+    q = normalize_text(query)
+    if not q:
+        return False
+    if wants_explanation(q):
+        return False
+
+    # Semantic information/discovery requests should go retrieval + LLM path.
+    if re.search(r"\b(info|information|about|overview|summary|explain|insight|insights|describe)\b", q):
+        return False
+    if re.search(r"\b(list|show|which|find)\b", q) and not re.search(
+        r"\b(columns?|schema|fields?|rows?|records?|entries?)\b", q
+    ):
+        return False
+
+    # Column/schema/shape requests.
+    if re.search(r"\b(columns?|schema|fields?|field names?|sheet names?)\b", q):
+        return True
+    if re.search(r"\b(how many|count|number of|total)\b.*\b(rows?|records?|entries?)\b", q):
+        return True
+
+    # Explicit lookup by identifier.
+    if re.search(r"\b(id|ref_id|study_id|record_id|nct_id|trial_id)\s*[:=]?\s*[a-z0-9_-]+\b", q):
+        return True
+
+    # Explicit filter conditions.
+    if re.search(
+        r"\bwhere\b.+\b(=|==|>|<|>=|<=|contains|between|at least|at most|less than|greater than)\b",
+        q,
+    ):
+        return True
+    if parse_condition(q):
+        return True
+    if _extract_relative_threshold(q):
+        return True
+
+    # Semantic/discovery list queries should use retrieval+LLM path.
+    if re.search(r"\b(list|show|which|find)\b", q):
+        return False
+
+    return False
+
+
 
 
 def polish_answer(answer: str, query: str, max_lines: int = POSTPROCESS_MAX_LINES) -> str:
@@ -808,12 +897,12 @@ def polish_answer(answer: str, query: str, max_lines: int = POSTPROCESS_MAX_LINE
         char_limit = POSTPROCESS_LIST_MAX_CHARS if long_output_mode else POSTPROCESS_MAX_CHARS
         filtered = filtered[:line_limit]
         compact = "\n".join(filtered)
-        return compact[:char_limit].strip()
+        return truncate_text_at_boundary(compact, char_limit).strip()
 
     expl_line_limit = POSTPROCESS_LIST_MAX_LINES if long_output_mode else (max_lines + 10)
     expl_char_limit = POSTPROCESS_LIST_MAX_CHARS if long_output_mode else max(POSTPROCESS_MAX_CHARS, 6000)
     verbose = "\n".join(filtered[:expl_line_limit]).strip()
-    return verbose[:expl_char_limit].strip()
+    return truncate_text_at_boundary(verbose, expl_char_limit).strip()
 
 
 def workbook_signature(sheets: Dict[str, pd.DataFrame]) -> str:
@@ -856,10 +945,18 @@ def find_sheet_mentions(query: str, sheets: Dict[str, pd.DataFrame]) -> List[str
 
 def best_matching_column(query_text: str, sheets: Dict[str, pd.DataFrame], sheet_hint: Optional[str] = None) -> Optional[Tuple[str, str]]:
     """Find best matching column for free-form user text."""
-    query_norm = normalize_key(query_text)
-    query_words = set(normalize_text(query_text).split())
+    query_clean = normalize_text(query_text)
+    query_norm = normalize_key(query_clean)
+    query_words = set(query_clean.split())
     if not query_norm and not query_words:
         return None
+
+    expanded_terms = set(query_words)
+    for base, variants in COLUMN_ALIAS_HINTS.items():
+        if base in query_words:
+            expanded_terms.update(variants)
+        if any(v in query_words for v in variants):
+            expanded_terms.add(base)
 
     best_score = 0
     best_match: Optional[Tuple[str, str]] = None
@@ -879,14 +976,18 @@ def best_matching_column(query_text: str, sheets: Dict[str, pd.DataFrame], sheet
             if query_norm and query_norm in col_norm:
                 score += 40
 
-            overlap = len([w for w in col_words if len(w) > 2 and w in query_words])
-            score += overlap * 10
+            overlap = len([w for w in col_words if len(w) > 2 and w in expanded_terms])
+            score += overlap * 14
+            fuzzy = SequenceMatcher(None, query_clean, normalize_text(col_str)).ratio()
+            score += int(fuzzy * 30)
+            if any(w in col_norm for w in expanded_terms if len(w) > 2):
+                score += 8
 
             if score > best_score:
                 best_score = score
                 best_match = (sheet_name, col_str)
 
-    return best_match if best_score >= 20 else None
+    return best_match if best_score >= 24 else None
 
 
 def parse_condition(condition: str) -> Optional[Tuple[str, str, str]]:
@@ -1147,6 +1248,7 @@ def build_scope_sheets_index(dataset_ids: List[str], max_datasets: int = 4, max_
         ds_sheets = workbooks.get(ds) or {}
         if not ds_sheets:
             continue
+        touch_dataset_access(ds)
         ds_label = dataset_label(ds)
         added = 0
         for sheet_name, df in ds_sheets.items():
@@ -1219,10 +1321,50 @@ def build_data_scope_guidance_response(
         f"Example fields I can analyze: {field_preview}\n"
         "Try asking:\n"
         "1. show columns in <dataset>\n"
-        "2. find <field> for study_id <id>\n"
+        "2. find <field> for <id_column> <id_value>\n"
         "3. filter rows where <column> = <value>\n"
         "If you share external data in a table/file, I can analyze it for you."
     )
+
+
+def should_attempt_query_rewrite(message: str, sheets: Dict[str, pd.DataFrame]) -> bool:
+    """Only rewrite broad/ambiguous prompts to avoid unnecessary LLM hops."""
+    msg = normalize_text(message)
+    if not msg:
+        return False
+    if len(msg.split()) < 4:
+        return False
+    if query_mentions_schema(msg, sheets):
+        return False
+    if is_explicit_data_request(msg):
+        return False
+    if re.search(r"\b(where|count|sum|mean|average|min|max|unique|distinct|columns?|schema)\b", msg):
+        return False
+    return True
+
+
+async def maybe_rewrite_query(
+    message: str,
+    workbook: str,
+    sheets: Dict[str, pd.DataFrame],
+) -> Tuple[str, Optional[str]]:
+    """Best-effort rewrite for schema-agnostic user phrasing."""
+    if not should_attempt_query_rewrite(message, sheets):
+        return message, None
+    try:
+        rewritten = await asyncio.wait_for(
+            rewrite_query_for_data(message, workbook),
+            timeout=max(0.2, QUERY_REWRITE_TIMEOUT_SECONDS),
+        )
+    except Exception:
+        return message, None
+
+    rewritten_clean = clean(rewritten)
+    if not rewritten_clean:
+        return message, None
+    if normalize_text(rewritten_clean) == normalize_text(message):
+        return message, None
+    return rewritten_clean, rewritten_clean
 
 
 async def get_recent_history(workbook: str, limit: int = MAX_HISTORY * 2) -> List[Dict[str, str]]:
@@ -1262,7 +1404,7 @@ def llm_source_label() -> str:
 
 
 _azure_client: Optional[AzureOpenAI] = None
-AZURE_REASONING_MIN_TOKENS = int(os.getenv("AZURE_REASONING_MIN_TOKENS", "700"))
+AZURE_REASONING_MIN_TOKENS = int(os.getenv("AZURE_REASONING_MIN_TOKENS", "260"))
 
 
 def get_azure_client() -> AzureOpenAI:
@@ -1579,7 +1721,13 @@ def build_context(sheets: Dict[str, pd.DataFrame], query: str, workbook_name: st
     # Vector semantic retrieval
     if vector_store and workbook_name:
         try:
-            vector_results = vector_store.hybrid_search(workbook_name, query, top_k=3)
+            query_embedding = vector_store.encode_query(query)
+            vector_results = vector_store.hybrid_search(
+                workbook_name,
+                query,
+                top_k=3,
+                query_embedding=query_embedding,
+            )
             vector_results = [r for r in vector_results if r.get("score", 0.0) >= vector_threshold]
             if vector_results:
                 methods.append("Vector")
@@ -1820,9 +1968,11 @@ async def ensure_workbook_loaded(
 
     rel_key_hint = dataset_key(wb_name, wb_name)
     if not force_refresh and key in workbooks:
+        touch_dataset_access(key)
         schedule_index_build(key, workbooks[key])
         return workbooks[key], None, key
     if not force_refresh and rel_key_hint in workbooks:
+        touch_dataset_access(rel_key_hint)
         schedule_index_build(rel_key_hint, workbooks[rel_key_hint])
         return workbooks[rel_key_hint], None, rel_key_hint
 
@@ -1832,6 +1982,8 @@ async def ensure_workbook_loaded(
         if record:
             sheets = load_workbook_bytes(wb_name, record["file_data"])
             workbooks[key] = sheets
+            touch_dataset_access(key)
+            enforce_workbook_memory_limit(protected=[key])
             schedule_index_build(key, sheets)
             return workbooks[key], None, key
     except Exception:
@@ -1846,6 +1998,8 @@ async def ensure_workbook_loaded(
 
     rel_key = dataset_key(relational_table, relational_table)
     workbooks[rel_key] = sheets
+    touch_dataset_access(rel_key)
+    enforce_workbook_memory_limit(protected=[rel_key])
     schedule_index_build(rel_key, sheets)
     return workbooks[rel_key], None, rel_key
 
@@ -1929,35 +2083,149 @@ def _extract_relative_threshold(query: str) -> Optional[Tuple[str, float]]:
     return None
 
 
-def _select_preview_columns(df: pd.DataFrame, target_col: str, max_cols: int = 6) -> List[str]:
-    """Prioritize identifier and target fields for exact evidence previews."""
+def _select_preview_columns(
+    df: pd.DataFrame,
+    target_col: str,
+    max_cols: int = 6,
+    query: str = "",
+) -> List[str]:
+    """Prioritize target + query-relevant business fields for readable evidence rows."""
     cols = [str(c) for c in df.columns]
-    preferred_tokens = ("id", "study", "trial", "ref", "name", "arm", "outcome", "value")
-    selected: List[str] = []
+    if not cols:
+        return []
 
+    preferred_tokens = ("study", "trial", "name", "title", "arm", "treatment", "outcome", "phase", "sponsor", "condition")
+    technical_id_tokens = ("run_id", "batch_id", "document_id", "manual_upload_id", "chunk", "row")
+    query_terms = [t for t in normalize_text(query).split() if len(t) > 2]
+
+    scored: List[Tuple[float, str]] = []
     for c in cols:
         low = c.lower()
+        score = 0.0
+        if c == target_col:
+            score += 200.0
         if any(tok in low for tok in preferred_tokens):
-            selected.append(c)
-    if target_col not in selected and target_col in cols:
-        selected.append(target_col)
-    if not selected:
-        selected = cols[:max_cols]
-    # De-duplicate while preserving order.
+            score += 18.0
+        if any(tok in low for tok in technical_id_tokens):
+            score -= 20.0
+        overlap = sum(1 for term in query_terms if term in low)
+        score += overlap * 12.0
+        if low.endswith("_id"):
+            score += 4.0
+        scored.append((score, c))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    ordered = [c for _, c in scored[: max_cols + 2]]
+    if target_col in cols and target_col not in ordered:
+        ordered.insert(0, target_col)
+
     seen = set()
-    ordered = []
-    for c in selected:
+    result: List[str] = []
+    for c in ordered:
         if c in seen:
             continue
         seen.add(c)
-        ordered.append(c)
-    return ordered[:max_cols]
+        result.append(c)
+        if len(result) >= max_cols:
+            break
+    return result
+
+
+def _extract_list_target_token(query: str) -> str:
+    """Best-effort noun target for list/show/which queries."""
+    q = normalize_text(query)
+    patterns = [
+        r"\blist\s+(?:all\s+)?(?:the\s+)?([a-z_]+)\b",
+        r"\bshow\s+(?:all\s+)?(?:the\s+)?([a-z_]+)\b",
+        r"\bwhich\s+([a-z_]+)\b",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, q)
+        if not m:
+            continue
+        token = normalize_key(m.group(1))
+        if token and token not in {"all", "the", "matching", "results", "records", "entries", "rows", "data"}:
+            if token.endswith("s") and len(token) > 3:
+                token = token[:-1]
+            return token
+    return ""
+
+
+def _extract_identifier_lookup(query: str) -> Optional[Tuple[str, str]]:
+    """Extract explicit identifier lookup (e.g., ref id 12345, study_id=ABC-7)."""
+    q = normalize_text(query)
+    patterns = [
+        r"\b(ref[\s_]*id|study[\s_]*id|record[\s_]*id|trial[\s_]*id|nct[\s_]*id|id)\b\s*(?:[:=#]|is|=)?\s*([a-z0-9_\-]{2,})\b",
+        r"\bfor\s+(ref[\s_]*id|study[\s_]*id|record[\s_]*id|trial[\s_]*id|nct[\s_]*id|id)\s*([a-z0-9_\-]{2,})\b",
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, q, flags=re.IGNORECASE)
+        if not m:
+            continue
+        key = normalize_key(m.group(1))
+        value = (m.group(2) or "").strip().strip("?.!,;")
+        if key and value:
+            return key, value
+    return None
+
+
+def _is_metric_like_column(col_name: str) -> bool:
+    low = str(col_name or "").lower()
+    metric_tokens = ("value", "score", "count", "number", "rate", "percent", "pct", "amount", "mean", "average")
+    return any(tok in low for tok in metric_tokens)
+
+
+def _choose_list_display_column(df: pd.DataFrame, fallback_col: str, list_target: str) -> str:
+    """Pick an entity-style display column for list queries."""
+    cols = [str(c) for c in df.columns]
+    if not cols:
+        return fallback_col
+    if not list_target and not _is_metric_like_column(fallback_col):
+        return fallback_col
+
+    descriptor_tokens = ("name", "title", "label", "acronym", "trial", "study", "sponsor", "type", "category", "arm", "treatment")
+    candidates: List[Tuple[float, str]] = []
+    for c in cols:
+        low = c.lower()
+        score = 0.0
+        if c == fallback_col:
+            score += 1.0
+        if list_target and list_target in normalize_key(low):
+            score += 3.0
+        if any(tok in low for tok in descriptor_tokens):
+            score += 2.0
+        if low.endswith("_id"):
+            score += 0.3
+        if _is_metric_like_column(low):
+            score -= 2.0
+        try:
+            series = df[c]
+            alpha_ratio = float(series.astype(str).str.contains(r"[A-Za-z]", regex=True, na=False).mean())
+            score += alpha_ratio
+        except Exception:
+            pass
+        candidates.append((score, c))
+
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    best = candidates[0][1] if candidates else fallback_col
+    return best or fallback_col
 
 
 def _build_exact_global_evidence(ranked_ids: List[str], query: str) -> List[str]:
     """Build deterministic column/row evidence across top-ranked datasets."""
     lines: List[str] = []
     threshold = _extract_relative_threshold(query)
+    query_norm = normalize_text(query)
+    identifier_lookup = _extract_identifier_lookup(query_norm)
+    list_like_query = bool(
+        re.search(r"\b(list|show|top|unique|distinct|distribution|breakdown|values?)\b", query_norm)
+    )
+    list_target = _extract_list_target_token(query_norm)
+    entity_terms = [
+        t.lower()
+        for t in re.findall(r"[A-Za-z0-9_\-]{3,}", str(query or ""))
+        if ("-" in t or any(ch.isdigit() for ch in t))
+    ][:8]
     stop_words = {
         "list", "show", "give", "provide", "about", "with", "that", "this", "from", "across",
         "all", "the", "has", "have", "for", "data", "dataset", "table", "file", "value", "values",
@@ -1980,10 +2248,113 @@ def _build_exact_global_evidence(ranked_ids: List[str], query: str) -> List[str]
         # Generic scoring: lexical overlap + numeric readiness.
         return (overlap * 2.0) + (numeric_ratio * 2.0)
 
+    if identifier_lookup:
+        id_key, id_value = identifier_lookup
+        id_value_low = id_value.lower()
+        requested_ref = re.sub(
+            r"\b(ref[\s_]*id|study[\s_]*id|record[\s_]*id|trial[\s_]*id|nct[\s_]*id|id)\b\s*(?:[:=#]|is|=)?\s*"
+            + re.escape(id_value_low),
+            " ",
+            query_norm,
+            flags=re.IGNORECASE,
+        )
+        requested_ref = re.sub(
+            r"\b(what|is|are|show|tell|give|me|for|of|in|with|where|details?|record|row|the)\b",
+            " ",
+            requested_ref,
+        )
+        requested_ref = re.sub(r"[^a-z0-9_ ]+", " ", requested_ref)
+        requested_ref = re.sub(r"\s+", " ", requested_ref).strip()
+
+        for ds in ranked_ids[:GLOBAL_EXACT_MAX_DATASETS]:
+            sheets = workbooks.get(ds) or {}
+            if not sheets:
+                continue
+            touch_dataset_access(ds)
+
+            for sheet_name, df in sheets.items():
+                if df is None or df.empty:
+                    continue
+
+                id_like_cols = [
+                    str(c)
+                    for c in df.columns
+                    if any(tok in normalize_key(str(c)) for tok in ("id", "identifier", "ref", "study", "record", "trial", "nct", "code", "key", "number"))
+                ]
+                preferred_col = best_id_column(df, normalize_key)
+                if preferred_col and preferred_col in df.columns and preferred_col not in id_like_cols:
+                    id_like_cols.insert(0, preferred_col)
+                if not id_like_cols:
+                    continue
+
+                ranked_cols: List[Tuple[float, str]] = []
+                for col in id_like_cols:
+                    col_key = normalize_key(col)
+                    score = 0.0
+                    if id_key and id_key in col_key:
+                        score += 5.0
+                    if col_key in {"id", "recordid", "studyid", "refid", "trialid", "nctid"}:
+                        score += 2.5
+                    if col_key.endswith("id"):
+                        score += 1.0
+                    ranked_cols.append((score, col))
+                ranked_cols.sort(key=lambda x: x[0], reverse=True)
+
+                matched_rows = pd.DataFrame()
+                matched_id_col = ""
+                for _, id_col in ranked_cols[:8]:
+                    try:
+                        text_mask = df[id_col].astype(str).str.strip().str.lower() == id_value_low
+                    except Exception:
+                        text_mask = pd.Series([False] * len(df), index=df.index)
+
+                    numeric_mask = pd.Series([False] * len(df), index=df.index)
+                    if re.fullmatch(r"-?\d+(?:\.\d+)?", id_value):
+                        try:
+                            numeric_mask = pd.to_numeric(df[id_col], errors="coerce") == float(id_value)
+                        except Exception:
+                            numeric_mask = pd.Series([False] * len(df), index=df.index)
+
+                    mask = text_mask | numeric_mask
+                    if bool(mask.any()):
+                        matched_rows = df[mask].head(GLOBAL_EXACT_SAMPLE_ROWS)
+                        matched_id_col = id_col
+                        break
+
+                if matched_rows.empty:
+                    continue
+
+                display_col = matched_id_col
+                if requested_ref:
+                    col_match = best_matching_column(requested_ref, {sheet_name: df}, sheet_name)
+                    if col_match:
+                        _, display_col = col_match
+
+                lines.append(
+                    f"[dataset={ds}] exact match {sheet_name}.{matched_id_col} = {id_value} -> {len(matched_rows)} rows"
+                )
+                preview_cols = _select_preview_columns(df, display_col, query=query)
+                if matched_id_col not in preview_cols:
+                    preview_cols.insert(0, matched_id_col)
+                    preview_cols = preview_cols[:6]
+                for _, row in matched_rows.iterrows():
+                    rendered: List[str] = []
+                    for c in preview_cols:
+                        val = normalize_cell_text(row.get(c))
+                        if val:
+                            rendered.append(f"{c}: {val}")
+                    if rendered:
+                        lines.append(" | ".join(rendered))
+                if lines:
+                    return lines[:GLOBAL_EXACT_MAX_LINES]
+
+        return [f"No exact row found for {id_key} = {id_value} in the indexed datasets."]
+
     for ds in ranked_ids[:GLOBAL_EXACT_MAX_DATASETS]:
         sheets = workbooks.get(ds) or {}
         if not sheets:
             continue
+        touch_dataset_access(ds)
         candidates: List[Tuple[float, str, str]] = []
         if threshold:
             for sheet_name, df in sheets.items():
@@ -2000,11 +2371,42 @@ def _build_exact_global_evidence(ranked_ids: List[str], query: str) -> List[str]
             col_match = best_matching_column(query, sheets)
             if col_match:
                 candidates = [(1.0, col_match[0], col_match[1])]
+            elif list_like_query and list_target:
+                for sheet_name, df in sheets.items():
+                    if df is None or df.empty:
+                        continue
+                    for col in list(df.columns)[:80]:
+                        col_name = str(col)
+                        key = normalize_key(col_name)
+                        if list_target in key:
+                            candidates.append((1.2, sheet_name, col_name))
+            if entity_terms:
+                for sheet_name, df in sheets.items():
+                    if df is None or df.empty:
+                        continue
+                    for col in list(df.columns)[:60]:
+                        col_name = str(col)
+                        try:
+                            text_series = df[col_name].astype(str).str.lower()
+                            hit_count = 0
+                            for term in entity_terms[:4]:
+                                hit_count += int(text_series.str.contains(re.escape(term), na=False).sum())
+                            if hit_count > 0:
+                                candidates.append((0.7 + min(2.0, hit_count / 10.0), sheet_name, col_name))
+                        except Exception:
+                            continue
+                if candidates:
+                    candidates.sort(key=lambda x: x[0], reverse=True)
+                    candidates = candidates[:4]
 
         for _, sheet_name, col_name in candidates:
             df = sheets.get(sheet_name)
             if df is None or df.empty or col_name not in df.columns:
                 continue
+
+            display_col = col_name
+            if list_like_query:
+                display_col = _choose_list_display_column(df, col_name, list_target)
 
             if threshold:
                 op, value = threshold
@@ -2017,7 +2419,7 @@ def _build_exact_global_evidence(ranked_ids: List[str], query: str) -> List[str]
                     lines.append(
                         f"[dataset={ds}] filter {sheet_name}.{col_name} ({op} {value:g}) -> {int(mask.sum())} rows"
                     )
-                    preview_cols = _select_preview_columns(df, col_name)
+                    preview_cols = _select_preview_columns(df, display_col, query=query)
                     for _, row in matched.iterrows():
                         rendered: List[str] = []
                         for c in preview_cols:
@@ -2032,19 +2434,46 @@ def _build_exact_global_evidence(ranked_ids: List[str], query: str) -> List[str]
 
             # Text-match fallback for condition-free evidence queries.
             try:
-                text_series = df[col_name].astype(str).str.lower()
                 mask = pd.Series(False, index=df.index)
-                for tok in query_tokens[:6]:
-                    mask = mask | text_series.str.contains(re.escape(tok), na=False)
-                matched_text = df[mask].head(GLOBAL_EXACT_SAMPLE_ROWS) if mask.any() else pd.DataFrame()
+                search_terms = list(dict.fromkeys(query_tokens[:6] + entity_terms[:4]))
+                if list_like_query and list_target:
+                    generic_list_terms = {"trial", "trials", "study", "studies", "sponsor", "sponsors", list_target}
+                    active_terms = [t for t in search_terms if t not in generic_list_terms]
+                else:
+                    active_terms = search_terms
+
+                if list_like_query and not active_terms:
+                    # No explicit filter term (e.g. "list all sponsors"): return representative rows.
+                    mask = pd.Series(True, index=df.index)
+                else:
+                    search_cols: List[str] = [col_name, display_col]
+                    descriptor_cols = [
+                        str(c) for c in df.columns
+                        if any(tok in str(c).lower() for tok in ("type", "category", "name", "title", "acronym", "sponsor", "study", "trial", "arm", "treatment", "outcome"))
+                    ]
+                    search_cols.extend(descriptor_cols[:10])
+                    seen_cols = set()
+                    compact_cols: List[str] = []
+                    for c in search_cols:
+                        if c in seen_cols or c not in df.columns:
+                            continue
+                        seen_cols.add(c)
+                        compact_cols.append(c)
+                    for sc in compact_cols:
+                        series = df[sc].astype(str).str.lower()
+                        for tok in active_terms:
+                            mask = mask | series.str.contains(re.escape(tok), na=False)
+
+                sample_rows = max(GLOBAL_EXACT_SAMPLE_ROWS, 12 if list_like_query else GLOBAL_EXACT_SAMPLE_ROWS)
+                matched_text = df[mask].head(sample_rows) if mask.any() else pd.DataFrame()
             except Exception:
                 matched_text = pd.DataFrame()
 
             if not matched_text.empty:
                 lines.append(
-                    f"[dataset={ds}] matches in {sheet_name}.{col_name} -> {int(mask.sum())} rows"
+                    f"[dataset={ds}] matches in {sheet_name}.{display_col} -> {int(mask.sum())} rows"
                 )
-                preview_cols = _select_preview_columns(df, col_name)
+                preview_cols = _select_preview_columns(df, display_col, query=query)
                 for _, row in matched_text.iterrows():
                     rendered: List[str] = []
                     for c in preview_cols:
@@ -2057,10 +2486,17 @@ def _build_exact_global_evidence(ranked_ids: List[str], query: str) -> List[str]
                     break
                 continue
 
-            value_counts = normalized_non_empty_text_series(df[col_name]).value_counts().head(GLOBAL_EXACT_TOP_VALUES)
+            if entity_terms and not list_like_query:
+                # For entity lookups, avoid noisy global top-values dumps.
+                continue
+
+            if list_like_query and _is_metric_like_column(display_col):
+                # Avoid emitting metric-only top values when user asked for list entities.
+                continue
+            value_counts = normalized_non_empty_text_series(df[display_col]).value_counts().head(GLOBAL_EXACT_TOP_VALUES)
             if not value_counts.empty:
                 rendered = ", ".join(f"{idx} ({count})" for idx, count in value_counts.items())
-                lines.append(f"[dataset={ds}] top values in {sheet_name}.{col_name}: {rendered}")
+                lines.append(f"[dataset={ds}] top values in {sheet_name}.{display_col}: {rendered}")
                 if len(lines) >= GLOBAL_EXACT_MAX_LINES:
                     break
 
@@ -2093,12 +2529,19 @@ def rank_datasets_for_query(dataset_ids: List[str], query: str, max_datasets: in
         if ds not in candidate_ids:
             candidate_ids.append(ds)
 
+    query_embedding = None
+    if vector_store:
+        try:
+            query_embedding = vector_store.encode_query(query)
+        except Exception:
+            query_embedding = None
+
     ranked: List[Tuple[float, str]] = []
     for ds in candidate_ids:
         score = 0.0
         if vector_store:
             try:
-                hits = vector_store.hybrid_search(ds, query, top_k=1)
+                hits = vector_store.hybrid_search(ds, query, top_k=1, query_embedding=query_embedding)
                 if hits:
                     score = max(score, float(hits[0].get("score", 0.0)))
             except Exception:
@@ -2124,13 +2567,22 @@ def build_global_context(dataset_ids: List[str], query: str) -> Tuple[str, str]:
     methods: List[str] = []
     ranked_ids = rank_datasets_for_query(dataset_ids, query, max_datasets=GLOBAL_QUERY_DATASETS)
     entities: List[str] = []
+    use_graph = should_use_graph_rag(query)
+    query_embedding = None
+    if vector_store:
+        try:
+            query_embedding = vector_store.encode_query(query)
+        except Exception:
+            query_embedding = None
 
     # Step 2: extract entities from query
-    if graph_rag:
+    if graph_rag and use_graph:
         try:
             entities = graph_rag.extract_query_entities(query)
         except Exception:
             entities = []
+    else:
+        entities = [t for t in re.findall(r"[A-Za-z0-9_\-]{3,}", query) if any(ch.isalpha() for ch in t)][:6]
 
     if entities:
         methods.append("EntityExtract")
@@ -2152,9 +2604,10 @@ def build_global_context(dataset_ids: List[str], query: str) -> Tuple[str, str]:
             ctx.extend(exact_lines)
 
     # Step 3: graph traversal from extracted entities
-    if graph_rag:
+    if graph_rag and use_graph:
         graph_hits: List[Dict[str, Any]] = []
         for ds in ranked_ids[:GLOBAL_GRAPH_DATASETS]:
+            touch_dataset_access(ds)
             try:
                 if ds not in graph_rag.graphs:
                     ds_sheets = workbooks.get(ds)
@@ -2193,8 +2646,14 @@ def build_global_context(dataset_ids: List[str], query: str) -> Tuple[str, str]:
     if vector_store:
         vector_hits: List[Dict[str, Any]] = []
         for ds in ranked_ids:
+            touch_dataset_access(ds)
             try:
-                hits = vector_store.hybrid_search(ds, query, top_k=VECTOR_TOP_K)
+                hits = vector_store.hybrid_search(
+                    ds,
+                    query,
+                    top_k=VECTOR_TOP_K,
+                    query_embedding=query_embedding,
+                )
             except Exception:
                 hits = []
             # Entity-expanded retrieval improves acronym/code recall (e.g., ACR50).
@@ -2370,6 +2829,7 @@ async def select_workbook(workbook: str, table_name: Optional[str] = None):
 async def chat(request: ChatRequest):
     """Global chat endpoint over all indexed schema datasets."""
     dataset_id = "__global__"
+    started_at = time.perf_counter()
 
     query = request.message.strip()
     if not query:
@@ -2379,7 +2839,8 @@ async def chat(request: ChatRequest):
     history = await get_recent_history(dataset_id, limit=MAX_HISTORY * 4)
     effective_query, followup_anchor = resolve_followup_query(query, history)
     semantic_query = apply_query_synonyms(effective_query)
-    mode = "global_rag_pipeline"
+    routing_query = semantic_query
+    mode = "global_rag_pipeline_v4"
     route_steps.append("pipeline:global_graph+vector")
     if followup_anchor:
         route_steps.append(f"followup:anchored:{followup_anchor}")
@@ -2388,7 +2849,15 @@ async def chat(request: ChatRequest):
     if cache_id in cache:
         route_steps.append("cache:hit")
         log_route_decision(dataset_id, query, route_steps)
-        return {"response": cache[cache_id], "source": "Cached"}
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        return {
+            "response": cache[cache_id],
+            "source": "Cached",
+            "confidence": 0.72,
+            "evidence": [],
+            "latency_ms": latency_ms,
+            "query_used": semantic_query,
+        }
 
     route_steps.append("scope:global")
     dataset_ids = await get_global_dataset_ids_cached()
@@ -2396,36 +2865,159 @@ async def chat(request: ChatRequest):
         return {"response": "No datasets are available to query.", "source": "GlobalRAG"}
 
     scope_sheets = build_scope_sheets_index(dataset_ids)
+    semantic_query, rewritten = await maybe_rewrite_query(semantic_query, dataset_id, scope_sheets)
+    if rewritten:
+        route_steps.append("query:rewritten")
+        cache_id = cache_key(dataset_id, semantic_query, mode, signature)
+        if cache_id in cache:
+            route_steps.append("cache:hit:rewritten")
+            log_route_decision(dataset_id, query, route_steps)
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            return {
+                "response": cache[cache_id],
+                "source": "Cached",
+                "confidence": 0.72,
+                "evidence": [],
+                "latency_ms": latency_ms,
+                "query_used": semantic_query,
+            }
+
     if should_return_data_scope_guidance(semantic_query, scope_sheets):
         answer = build_data_scope_guidance_response(query, dataset_ids, scope_sheets)
         set_cache(cache_id, answer)
         await remember_turn(dataset_id, query, answer)
         route_steps.append("fallback:data_scope_guidance")
         log_route_decision(dataset_id, query, route_steps)
-        return {"response": answer, "source": "Guidance (Data Scope)"}
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        return {
+            "response": answer,
+            "source": "Guidance (Data Scope)",
+            "confidence": 0.85,
+            "evidence": [],
+            "latency_ms": latency_ms,
+            "query_used": semantic_query,
+        }
 
-    context, methods = build_global_context(dataset_ids, semantic_query)
+    exact_intent = should_use_global_deterministic_fastpath(routing_query)
+    fast_exact_lines: List[str] = []
+    if exact_intent:
+        ranked_for_exact = rank_datasets_for_query(
+            dataset_ids,
+            semantic_query,
+            max_datasets=min(4, GLOBAL_QUERY_DATASETS),
+        )
+        fast_exact_lines = _build_exact_global_evidence(ranked_for_exact, semantic_query)
+    if fast_exact_lines and exact_intent and not wants_explanation(semantic_query):
+        answer_context = "\n".join(fast_exact_lines[:GLOBAL_EXACT_MAX_LINES])
+        answer = context_to_fast_answer(answer_context, query=effective_query, max_lines=10)
+        if not clean(answer):
+            answer = answer_context
+        evidence = parse_evidence_lines(answer_context)
+        confidence = compute_confidence(
+            methods="GlobalStructuredEvidence+Deterministic",
+            deterministic_method="GlobalStructuredEvidence",
+            evidence=evidence,
+            answer_text=answer,
+        )
+        set_cache(cache_id, answer)
+        await remember_turn(dataset_id, query, answer)
+        route_steps.append("fastpath:deterministic_global")
+        log_route_decision(dataset_id, query, route_steps)
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        return {
+            "response": answer,
+            "source": "Deterministic Global Evidence",
+            "confidence": confidence,
+            "evidence": evidence,
+            "latency_ms": latency_ms,
+            "query_used": semantic_query,
+        }
+
+    methods = "NoRelevantRetrieval"
+    context = "\n".join(fast_exact_lines) if (fast_exact_lines and exact_intent) else ""
+    context_query = semantic_query if exact_intent else routing_query
+    try:
+        context, methods = await asyncio.wait_for(
+            asyncio.to_thread(build_global_context, dataset_ids, context_query),
+            timeout=max(0.5, GLOBAL_CONTEXT_TIMEOUT_SECONDS),
+        )
+    except asyncio.TimeoutError:
+        route_steps.append("context:timeout_fallback")
+        if not context and fast_exact_lines:
+            context = "\n".join(fast_exact_lines)
+            methods = "GlobalStructuredEvidence"
+
     if not clean(context):
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
         return {
             "response": "I could not find relevant graph/vector evidence for this question. Please add a key term, entity, ID, or column hint.",
             "source": "GlobalRAG-NoEvidence",
+            "confidence": 0.12,
+            "evidence": [],
+            "latency_ms": latency_ms,
+            "query_used": semantic_query,
         }
+
     route_steps.append(f"context:{methods}")
-    answer = await ask_llm(context, semantic_query, dataset_id)
+    llm_timed_out = False
+    answer = ""
+
+    elapsed = time.perf_counter() - started_at
+    remaining_budget = CHAT_MAX_LATENCY_SECONDS - elapsed
+    semantic_info_query = bool(
+        re.search(r"\b(info|information|about|overview|summary|explain|describe)\b", normalize_text(effective_query))
+    )
+    base_timeout = CHAT_LLM_TIMEOUT_SECONDS
+    if semantic_info_query:
+        base_timeout = min(CHAT_MAX_LATENCY_SECONDS - 0.1, max(base_timeout, 4.5))
+    llm_timeout = min(base_timeout, max(0.0, remaining_budget - 0.15))
+
+    if llm_timeout >= 0.8:
+        try:
+            answer = await asyncio.wait_for(
+                ask_llm(context, effective_query, dataset_id),
+                timeout=llm_timeout,
+            )
+            route_steps.append("llm:global_data")
+        except asyncio.TimeoutError:
+            llm_timed_out = True
+            route_steps.append("llm:timeout")
+
+    if llm_timed_out or not clean(answer):
+        answer = context_to_fast_answer(context, query=effective_query, max_lines=12)
+        if not clean(answer):
+            answer = "I could not generate a response within the latency budget. Please retry with a more specific question."
+        route_steps.append("fallback:context_fast_answer")
 
     answer = polish_answer(answer, query)
     if not clean(answer):
         answer = "I could not generate a text response for this request. Please retry."
+
+    evidence = parse_evidence_lines(context)
+    confidence = compute_confidence(
+        methods=methods,
+        evidence=evidence,
+        llm_timeout=llm_timed_out,
+        answer_text=answer,
+    )
     set_cache(cache_id, answer)
     await remember_turn(dataset_id, query, answer)
-    route_steps.append("llm:global_data")
     log_route_decision(dataset_id, query, route_steps)
-    return {"response": answer, "source": f"AI ({llm_source_label()}) + {methods}"}
+    latency_ms = int((time.perf_counter() - started_at) * 1000)
+    return {
+        "response": answer,
+        "source": f"AI ({llm_source_label()}) + {methods}",
+        "confidence": confidence,
+        "evidence": evidence,
+        "latency_ms": latency_ms,
+        "query_used": semantic_query,
+    }
 
 
 @app.post("/chat/local")
 async def chat_local(request: ChatRequest):
     """Local mode: deterministic data answering and lightweight retrieval."""
+    started_at = time.perf_counter()
     workbook_name = normalize_workbook_name(request.workbook)
     source_table = normalize_table_name(request.table_name)
     if not workbook_name:
@@ -2441,23 +3033,72 @@ async def chat_local(request: ChatRequest):
 
     history = await get_recent_history(dataset_id, limit=MAX_HISTORY * 4)
     effective_query, _ = resolve_followup_query(query, history)
+    effective_query, rewritten = await maybe_rewrite_query(effective_query, dataset_id, sheets)
 
     if should_return_data_scope_guidance(effective_query, sheets):
         guidance = build_data_scope_guidance_response(query, [dataset_id], sheets)
-        return {"response": guidance, "source": "Local (Data Scope Guidance)"}
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        return {
+            "response": guidance,
+            "source": "Local (Data Scope Guidance)",
+            "confidence": 0.85,
+            "evidence": [],
+            "latency_ms": latency_ms,
+            "query_used": effective_query,
+        }
 
     deterministic_answer, deterministic_method = deterministic_data_answer(sheets, effective_query)
     if deterministic_answer:
-        return {"response": deterministic_answer, "source": f"Local ({deterministic_method})"}
+        evidence = parse_evidence_lines(deterministic_answer)
+        confidence = compute_confidence(
+            methods=f"Local:{deterministic_method}",
+            deterministic_method=deterministic_method,
+            evidence=evidence,
+            answer_text=deterministic_answer,
+        )
+        latency_ms = int((time.perf_counter() - started_at) * 1000)
+        return {
+            "response": deterministic_answer,
+            "source": f"Local ({deterministic_method})",
+            "confidence": confidence,
+            "evidence": evidence,
+            "latency_ms": latency_ms,
+            "query_used": effective_query,
+            "rewritten": bool(rewritten),
+        }
 
     context, methods = build_context(sheets, effective_query, dataset_id)
     if context:
-        lines = [line.strip() for line in context.split('\n') if line.strip() and ":" in line]
-        if lines:
-            local_line_limit = 120 if wants_large_output(effective_query) else 12
-            return {"response": "\n".join(lines[:local_line_limit]), "source": f"Local ({methods})"}
+        local_line_limit = 40 if wants_large_output(effective_query) else 12
+        answer = context_to_fast_answer(context, query=effective_query, max_lines=local_line_limit)
+        if clean(answer):
+            evidence = parse_evidence_lines(context)
+            confidence = compute_confidence(
+                methods=f"Local:{methods}",
+                evidence=evidence,
+                answer_text=answer,
+            )
+            latency_ms = int((time.perf_counter() - started_at) * 1000)
+            return {
+                "response": answer,
+                "source": f"Local ({methods})",
+                "confidence": confidence,
+                "evidence": evidence,
+                "latency_ms": latency_ms,
+                "query_used": effective_query,
+                "rewritten": bool(rewritten),
+            }
 
-    return {"response": "No strong local match found. Try AI mode.", "source": "Local Search"}
+    latency_ms = int((time.perf_counter() - started_at) * 1000)
+    return {
+        "response": "No strong local match found. Try AI mode.",
+        "source": "Local Search",
+        "confidence": 0.2,
+        "evidence": [],
+        "latency_ms": latency_ms,
+        "query_used": effective_query,
+        "rewritten": bool(rewritten),
+    }
 
 
 @app.get("/api/workbooks/{workbook}/analyze")
@@ -2561,6 +3202,51 @@ async def clear_global_history():
     return {"message": "Global history cleared", "workbook": "__global__"}
 
 
+@app.post("/api/accuracy/check")
+async def accuracy_check(request: AccuracyCheckRequest):
+    """Score one predicted answer against expected answer."""
+    metrics = score_answer_accuracy(request.expected, request.predicted)
+    return {
+        "expected": request.expected,
+        "predicted": request.predicted,
+        "metrics": metrics,
+    }
+
+
+@app.post("/api/accuracy/benchmark")
+async def accuracy_benchmark(request: AccuracyBenchmarkRequest):
+    """Aggregate lexical accuracy metrics over multiple answer pairs."""
+    if not request.items:
+        return JSONResponse({"error": "No benchmark items provided"}, status_code=400)
+
+    rows: List[Dict[str, Any]] = []
+    sum_precision = 0.0
+    sum_recall = 0.0
+    sum_f1 = 0.0
+    exact_matches = 0
+    contains_matches = 0
+
+    for idx, item in enumerate(request.items, start=1):
+        metrics = score_answer_accuracy(item.expected, item.predicted)
+        rows.append({"index": idx, "metrics": metrics})
+        sum_precision += float(metrics.get("token_precision", 0.0))
+        sum_recall += float(metrics.get("token_recall", 0.0))
+        sum_f1 += float(metrics.get("token_f1", 0.0))
+        exact_matches += int(bool(metrics.get("exact_match")))
+        contains_matches += int(bool(metrics.get("contains_expected")))
+
+    total = len(request.items)
+    return {
+        "total": total,
+        "exact_match_rate": round(exact_matches / total, 3),
+        "contains_expected_rate": round(contains_matches / total, 3),
+        "avg_token_precision": round(sum_precision / total, 3),
+        "avg_token_recall": round(sum_recall / total, 3),
+        "avg_token_f1": round(sum_f1 / total, 3),
+        "items": rows,
+    }
+
+
 @app.get("/api/status")
 async def get_status():
     """Get system status including active RAG components."""
@@ -2574,6 +3260,9 @@ async def get_status():
         "cache_size": len(cache),
         "dataset_cache_count": len(global_dataset_ids_cache),
         "indexing_active": len([1 for t in indexing_tasks.values() if not t.done()]),
+        "max_loaded_datasets": MAX_LOADED_DATASETS,
+        "chat_latency_budget_seconds": CHAT_MAX_LATENCY_SECONDS,
+        "llm_timeout_seconds": CHAT_LLM_TIMEOUT_SECONDS,
     }
 
 

@@ -7,6 +7,7 @@ import json
 import pickle
 import re
 import hashlib
+import time
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 import numpy as np
@@ -70,9 +71,61 @@ class VectorStore:
         # In-memory indices
         self.indices: Dict[str, faiss.IndexFlatIP] = {}
         self.chunks: Dict[str, List[Dict[str, Any]]] = {}
+        self.query_embedding_cache: Dict[str, Tuple[float, np.ndarray]] = {}
+        self.query_embedding_cache_ttl = float(os.getenv("VECTOR_QUERY_CACHE_TTL_SECONDS", "120"))
         
         # Load existing indices
         self._load_all_indices()
+
+    def _cache_query_embedding(self, query: str, vector: np.ndarray) -> np.ndarray:
+        key = str(query or "").strip().lower()
+        now = time.time()
+        self.query_embedding_cache[key] = (now, vector)
+        if len(self.query_embedding_cache) > 1000:
+            oldest_key = min(self.query_embedding_cache.items(), key=lambda item: item[1][0])[0]
+            self.query_embedding_cache.pop(oldest_key, None)
+        return vector
+
+    def encode_query(self, query: str) -> Optional[np.ndarray]:
+        """Encode a query once and reuse across dataset searches."""
+        if not self.embedder:
+            return None
+        key = str(query or "").strip().lower()
+        if not key:
+            return None
+        now = time.time()
+        cached = self.query_embedding_cache.get(key)
+        if cached and (now - cached[0]) <= self.query_embedding_cache_ttl:
+            return cached[1]
+        query_embedding = self.embedder.encode([query])
+        query_embedding = np.array(query_embedding).astype("float32")
+        faiss.normalize_L2(query_embedding)
+        return self._cache_query_embedding(query, query_embedding)
+
+    def search_with_embedding(
+        self,
+        workbook_name: str,
+        query_embedding: np.ndarray,
+        top_k: int = 5
+    ) -> List[Dict[str, Any]]:
+        """Search using a precomputed, normalized query embedding."""
+        if workbook_name not in self.indices:
+            return []
+        if query_embedding is None:
+            return []
+        index = self.indices[workbook_name]
+        chunks = self.chunks[workbook_name]
+        k = min(top_k, len(chunks))
+        if k <= 0:
+            return []
+        scores, indices = index.search(query_embedding, k)
+        results = []
+        for i, idx in enumerate(indices[0]):
+            if idx < len(chunks):
+                result = chunks[idx].copy()
+                result["score"] = float(scores[0][i])
+                results.append(result)
+        return results
     
     def _get_workbook_path(self, workbook_name: str) -> Path:
         """Get the storage path for a workbook's index."""
@@ -275,34 +328,16 @@ class VectorStore:
         if workbook_name not in self.indices:
             return []
         
-        index = self.indices[workbook_name]
-        chunks = self.chunks[workbook_name]
-        
-        # Embed query
-        query_embedding = self.embedder.encode([query])
-        query_embedding = np.array(query_embedding).astype('float32')
-        faiss.normalize_L2(query_embedding)
-        
-        # Search
-        k = min(top_k, len(chunks))
-        scores, indices = index.search(query_embedding, k)
-        
-        # Collect results
-        results = []
-        for i, idx in enumerate(indices[0]):
-            if idx < len(chunks):
-                result = chunks[idx].copy()
-                result["score"] = float(scores[0][i])
-                results.append(result)
-        
-        return results
+        query_embedding = self.encode_query(query)
+        return self.search_with_embedding(workbook_name, query_embedding, top_k=top_k)
     
     def hybrid_search(
         self,
         workbook_name: str,
         query: str,
         top_k: int = 5,
-        keyword_boost: float = 0.3
+        keyword_boost: float = 0.3,
+        query_embedding: Optional[np.ndarray] = None
     ) -> List[Dict[str, Any]]:
         """
         Hybrid search combining semantic and keyword matching.
@@ -317,7 +352,9 @@ class VectorStore:
             List of relevant chunks with combined scores
         """
         # Get semantic results
-        results = self.search(workbook_name, query, top_k=top_k * 2)
+        if query_embedding is None:
+            query_embedding = self.encode_query(query)
+        results = self.search_with_embedding(workbook_name, query_embedding, top_k=top_k * 2)
         
         if not results:
             return []

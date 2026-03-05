@@ -11,6 +11,7 @@ import json
 import re
 import hashlib
 import threading
+from collections import defaultdict
 
 
 class GraphRAGManager:
@@ -20,13 +21,14 @@ class GraphRAGManager:
         self.index_dir = Path(index_dir)
         self.index_dir.mkdir(parents=True, exist_ok=True)
         self.chunk_size = chunk_size
-        self.max_values_per_column = 40
+        self.max_values_per_column = 50
         self.graphs: Dict[str, nx.DiGraph] = {}
         self.embedder = None
         self.global_graph_name = "__global_graph__"
         self.global_graph_path = self.index_dir / f"{self.global_graph_name}.graphml"
         self.global_graph: Optional[nx.DiGraph] = None
         self._graph_lock = threading.RLock()
+        self.dataset_token_index: Dict[str, Dict[str, Set[str]]] = {}
     
     def _get_graph_path(self) -> Path:
         """All graph data is persisted to a single global graph file."""
@@ -75,6 +77,40 @@ class GraphRAGManager:
                 to_remove.append(str(node))
         if to_remove:
             G.remove_nodes_from(to_remove)
+        self.dataset_token_index.pop(dataset_id, None)
+
+    def _tokenize_for_index(self, text: str) -> List[str]:
+        tokens = [t for t in re.findall(r"[a-z0-9_]+", str(text or "").lower()) if len(t) > 2]
+        return tokens[:16]
+
+    def _rebuild_dataset_token_index(self, dataset_id: str, G: Optional[nx.DiGraph] = None) -> None:
+        graph = G or self.global_graph
+        if graph is None:
+            return
+        index: Dict[str, Set[str]] = defaultdict(set)
+        for node, data in graph.nodes(data=True):
+            node_id = str(node)
+            if not self._node_belongs_to_dataset(node_id, data, dataset_id):
+                continue
+            name = str(data.get("name", data.get("value", "")))
+            for tok in self._tokenize_for_index(name):
+                index[tok].add(node_id)
+        self.dataset_token_index[dataset_id] = dict(index)
+
+    def _candidate_nodes(self, G: nx.DiGraph, dataset_scope: Optional[str], terms: List[str]) -> Optional[Set[str]]:
+        if not dataset_scope:
+            return None
+        if dataset_scope not in self.dataset_token_index:
+            self._rebuild_dataset_token_index(dataset_scope, G)
+        token_index = self.dataset_token_index.get(dataset_scope, {})
+        candidates: Set[str] = set()
+        for term in terms:
+            if len(term) <= 2:
+                continue
+            matches = token_index.get(term)
+            if matches:
+                candidates.update(matches)
+        return candidates if candidates else None
     
     def _simple_tokenize(self, text: str) -> int:
         """Simple token count estimation."""
@@ -298,6 +334,7 @@ class GraphRAGManager:
             self.global_graph = G
             self.graphs[self.global_graph_name] = G
             self.graphs[workbook_name] = G
+            self._rebuild_dataset_token_index(workbook_name, G)
             return G
     
     def retrieve(self, workbook_name: str, query: str, top_k: int = 5) -> List[Dict[str, Any]]:
@@ -309,10 +346,13 @@ class GraphRAGManager:
 
         dataset_scope = workbook_name if workbook_name and workbook_name != self.global_graph_name else None
         query_lower = query.lower()
-        query_terms = query_lower.split()
+        query_terms = [t for t in re.findall(r"[a-z0-9_]+", query_lower) if len(t) > 2]
+        candidate_nodes = self._candidate_nodes(G, dataset_scope, query_terms)
         results = []
-        
-        for node, data in G.nodes(data=True):
+
+        node_iter = candidate_nodes if candidate_nodes is not None else [str(node) for node in G.nodes()]
+        for node in node_iter:
+            data = G.nodes[node]
             if dataset_scope and not self._node_belongs_to_dataset(str(node), data, dataset_scope):
                 continue
             node_type = data.get('type', '')
@@ -380,7 +420,11 @@ class GraphRAGManager:
             return self.retrieve(workbook_name, query, top_k=top_k)
 
         seed_nodes: Dict[str, float] = {}
-        for node, data in G.nodes(data=True):
+        seed_terms = [str(t).lower() for t in entity_terms if str(t).strip()]
+        candidate_nodes = self._candidate_nodes(G, dataset_scope, seed_terms + query_terms)
+        node_iter = candidate_nodes if candidate_nodes is not None else [str(node) for node in G.nodes()]
+        for node in node_iter:
+            data = G.nodes[node]
             if dataset_scope and not self._node_belongs_to_dataset(str(node), data, dataset_scope):
                 continue
             name = str(data.get("name", data.get("value", ""))).lower()
@@ -478,6 +522,7 @@ class GraphRAGManager:
                     graph_path.unlink()
                 self.global_graph = nx.DiGraph()
                 self.graphs = {}
+                self.dataset_token_index = {}
                 return True
 
             before = G.number_of_nodes()
@@ -485,6 +530,7 @@ class GraphRAGManager:
             changed = G.number_of_nodes() < before
             if changed:
                 self._save_graph(G)
+            self.dataset_token_index.pop(workbook_name, None)
             self.graphs.pop(workbook_name, None)
             self.graphs[self.global_graph_name] = G
             return changed

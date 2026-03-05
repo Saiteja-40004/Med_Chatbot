@@ -5,18 +5,30 @@ import pandas as pd
 
 
 def best_id_column(df: pd.DataFrame, normalize_key: Callable[[str], str]) -> Optional[str]:
-    id_cols = [str(c) for c in df.columns if "id" in str(c).lower()]
+    id_tokens = ("id", "identifier", "code", "key", "number", "ref", "record")
+    id_cols = [str(c) for c in df.columns if any(tok in str(c).lower() for tok in id_tokens)]
     if not id_cols:
         return None
-    id_cols = sorted(
-        id_cols,
-        key=lambda c: (
-            0 if normalize_key(c) in {"studyid", "study_id", "studyids", "study_ids"} else 1,
-            0 if "study" in c.lower() else 1,
-            len(c),
-        ),
-    )
-    return id_cols[0]
+    ranked: List[Tuple[float, str]] = []
+    row_count = max(1, len(df))
+    for col in id_cols:
+        key = normalize_key(col)
+        score = 0.0
+        if key in {"id", "identifier", "recordid", "recordidentifier"}:
+            score += 2.5
+        if "id" in key:
+            score += 1.2
+        if any(tok in key for tok in ("code", "key", "ref", "number")):
+            score += 0.8
+        try:
+            uniq_ratio = float(df[col].astype(str).nunique(dropna=True)) / float(row_count)
+            score += min(1.5, uniq_ratio * 1.5)
+        except Exception:
+            pass
+        score += max(0.0, 0.3 - (len(col) / 200.0))
+        ranked.append((score, col))
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return ranked[0][1]
 
 
 def render_unique_values(series: pd.Series) -> List[str]:
@@ -76,7 +88,7 @@ def answer_exact_intent(
     candidate_sheets = [sheet_mentions[0]] if sheet_mentions else list(sheets.keys())
 
     if intent == "list":
-        if re.search(r"\b(study[\s_]*id|ids?|id's)\b", q):
+        if re.search(r"\b((?:[a-z_ ]*)ids?|id's|identifiers?|codes?)\b", q):
             for sheet_name in candidate_sheets:
                 df = sheets[sheet_name]
                 id_col = best_id_column(df, normalize_key)
